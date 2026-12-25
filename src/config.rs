@@ -1,4 +1,6 @@
 pub use crate::evidence::locators::EvidenceMarkerVersion;
+#[cfg(feature = "periapsis")]
+pub use crate::periapsis::{PeriapsisConfig, PeriapsisConfigError};
 use crate::{
     config_candidate::{compose_candidate, resolve_sidecar_path},
     config_store::{BoxError, ConfigStore},
@@ -6,11 +8,8 @@ use crate::{
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
     owned_lane::{LaneGuard, OwnedLane},
-    periapsis::{
-        BlankConstructName, BodyName, ConstructName, TimeoutNotice, TimeoutNoticeError,
-        TurnTimeout, TurnTimeoutError,
-    },
     pre_send::ConstructId,
+    rate_limiter::MAX_SCOPE_SECS,
     slack::{SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
     teams::ConversationId,
     timestamp::Timestamp,
@@ -23,6 +22,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Read as _, Write as _},
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -43,9 +43,56 @@ pub enum ConfigError {
     #[error("config file not found at {path}")]
     NotFound { path: Utf8PathBuf },
     #[error("config parse error: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(#[from] ConfigParseError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Where config text was refused, and what kind of mistake it is.
+///
+/// `toml`'s own errors quote the refused value and its source line, and that
+/// can be the bot token. This one holds two numbers and a fixed phrase, so no
+/// log line, event, or tool result can show a config value through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("TOML parse error at line {line}, column {column}: {kind}")]
+pub struct ConfigParseError {
+    line: usize,
+    column: usize,
+    kind: &'static str,
+}
+
+impl ConfigParseError {
+    /// The phrases `serde` and `toml` start a message with.
+    const KINDS: [&'static str; 7] = [
+        "invalid type",
+        "invalid length",
+        "unknown variant",
+        "unknown field",
+        "missing field",
+        "duplicate field",
+        "duplicate key",
+    ];
+
+    /// Reads the place from `span` and the kind from the start of `message`,
+    /// or `other` for a message that starts with none of [`Self::KINDS`].
+    pub(crate) fn new(
+        text: &str,
+        span: Option<Range<usize>>,
+        message: &str,
+        other: &'static str,
+    ) -> Self {
+        let offset = span.map_or(0, |span| span.start);
+        let before = text.get(..offset).unwrap_or(text);
+        let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        Self {
+            line: before.matches('\n').count() + 1,
+            column: before[line_start..].chars().count() + 1,
+            kind: Self::KINDS
+                .into_iter()
+                .find(|&kind| message.starts_with(kind))
+                .unwrap_or(other),
+        }
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -102,6 +149,9 @@ fn allocate_generation(counter: &AtomicU64) -> Result<u64, ConfigGenerationError
 /// entry points; never read by the composition logic on its own.
 pub(crate) static NEXT_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Typed startup-only settings for the optional Forgejo CI adapter.
+pub use crate::ci::{CiConfig, CiConfigError};
+
 // ── Config types ─────────────────────────────────────────────────────────────
 
 /// Explicit native Teams conversation scope; credentials remain in the environment.
@@ -110,94 +160,6 @@ pub(crate) static NEXT_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub struct TeamsConfig {
     /// Conversations allowed to authenticate messages and use restored reply authority.
     pub allowed_conversations: BTreeSet<ConversationId>,
-}
-
-/// The voice body this Dione speaks for. `PERIAPSIS_BODY_TOKEN` turns
-/// Periapsis on; the token stays in the environment.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "RawPeriapsisConfig")]
-pub struct PeriapsisConfig {
-    /// The one body the bridge may connect as. Required when Periapsis is on.
-    pub body: Option<BodyName>,
-    /// The construct name sent to the bridge in `ready`. Required when
-    /// Periapsis is on.
-    pub construct: Option<ConstructName>,
-    /// How long the seat has to answer a turn.
-    pub turn_timeout: TurnTimeout,
-    /// Spoken when a turn times out. `None`, from an empty value, times out
-    /// in silence.
-    pub timeout_notice: Option<TimeoutNotice>,
-}
-
-impl Default for PeriapsisConfig {
-    fn default() -> Self {
-        Self {
-            body: None,
-            construct: None,
-            turn_timeout: TurnTimeout::DEFAULT,
-            timeout_notice: None,
-        }
-    }
-}
-
-/// `[periapsis]` as written.
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct RawPeriapsisConfig {
-    body: Option<BodyName>,
-    construct: Option<String>,
-    turn_timeout_secs: u64,
-    timeout_notice: String,
-}
-
-impl Default for RawPeriapsisConfig {
-    fn default() -> Self {
-        Self {
-            body: None,
-            construct: None,
-            turn_timeout_secs: TurnTimeout::DEFAULT.as_secs(),
-            timeout_notice: String::new(),
-        }
-    }
-}
-
-/// Why `[periapsis]` was refused.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum PeriapsisConfigError {
-    /// The timeout notice is longer than 1,024 bytes.
-    #[error(transparent)]
-    TimeoutNotice(TimeoutNoticeError),
-    /// The construct name is empty or blank.
-    #[error(transparent)]
-    Construct(BlankConstructName),
-    /// The turn timeout is out of range.
-    #[error(transparent)]
-    TurnTimeout(TurnTimeoutError),
-}
-
-impl TryFrom<RawPeriapsisConfig> for PeriapsisConfig {
-    type Error = PeriapsisConfigError;
-
-    fn try_from(raw: RawPeriapsisConfig) -> Result<Self, PeriapsisConfigError> {
-        let construct = raw
-            .construct
-            .map(ConstructName::new)
-            .transpose()
-            .map_err(PeriapsisConfigError::Construct)?;
-        // An empty notice is written as no notice: a turn times out in silence.
-        let timeout_notice = Some(raw.timeout_notice)
-            .filter(|notice| !notice.is_empty())
-            .map(TimeoutNotice::new)
-            .transpose()
-            .map_err(PeriapsisConfigError::TimeoutNotice)?;
-        Ok(Self {
-            body: raw.body,
-            construct,
-            turn_timeout: TurnTimeout::from_secs(raw.turn_timeout_secs)
-                .map_err(PeriapsisConfigError::TurnTimeout)?,
-            timeout_notice,
-        })
-    }
 }
 
 /// Slack access policy; tokens remain in the environment.
@@ -436,9 +398,14 @@ pub struct Config {
     pub timezone: Option<String>,
     /// Teams conversation admission, applied at startup.
     pub teams: TeamsConfig,
+    /// Optional selected-job CI source/listener; applied at startup only.
+    pub ci: Option<CiConfig>,
     /// Slack access policy, reread when the config reloads.
     pub slack: SlackConfig,
+    /// Which plugins are turned off, applied at startup.
+    pub plugins: PluginsConfig,
     /// The voice body Periapsis speaks for, applied at startup.
+    #[cfg(feature = "periapsis")]
     pub periapsis: PeriapsisConfig,
     pub access: AccessConfig,
     pub channels: Vec<ChannelConfig>,
@@ -465,18 +432,73 @@ pub struct Config {
     pub archive: ArchiveConfig,
     /// Pronoun enforcement via PronounDB.
     pub pronouns: PronounConfig,
-    /// Construct nameplate enrichment from construct-nameplates repo.
+    /// Construct nameplate enrichment, off until a source is set.
     pub nameplates: NameplateConfig,
     /// Ingress ledger phantom canary configuration.
     pub phantom_canary: PhantomCanaryConfig,
 }
 
+/// `[plugins]`: which plugins run. It accepts unknown keys and names, so a
+/// config written for another release still loads.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Ids of plugins to leave off. Their own sections are not read.
+    pub off: BTreeSet<String>,
+}
+
+impl Config {
+    /// Parses config text. Every load, reload, and edit parses through here, so
+    /// the section of a plugin that is off is never checked, and `toml`'s own
+    /// errors, which quote the text, go no further.
+    pub(crate) fn parse(text: &str) -> Result<Self, ConfigParseError> {
+        /// The part that decides which other sections are read.
+        #[derive(Deserialize)]
+        struct Switches {
+            #[serde(default)]
+            plugins: PluginsConfig,
+        }
+
+        let refused = |other: &'static str| {
+            move |e: toml::de::Error| ConfigParseError::new(text, e.span(), e.message(), other)
+        };
+        let mut document = toml::de::DeTable::parse(text).map_err(refused("syntax error"))?;
+        let switches = Switches::deserialize(toml::de::Deserializer::from(document.clone()))
+            .map_err(refused("invalid value"))?;
+        for id in crate::plugins::ids().filter(|id| switches.plugins.off.contains(*id)) {
+            document.get_mut().remove(id);
+        }
+        Self::deserialize(toml::de::Deserializer::from(document)).map_err(refused("invalid value"))
+    }
+}
+
 /// Configuration for the ingress ledger phantom canary alerts.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PhantomCanaryConfig {
     /// Channel ID to post phantom canary alerts to. Disabled if empty.
     pub alert_channel_id: String,
+    /// Seconds before the same alert may be posted again. Repeats until then
+    /// are counted, and the next alert says how many. 0 posts every one. A
+    /// day at most.
+    pub repeat_window_seconds: u64,
+}
+
+impl Default for PhantomCanaryConfig {
+    fn default() -> Self {
+        Self {
+            alert_channel_id: String::new(),
+            repeat_window_seconds: 300,
+        }
+    }
+}
+
+impl PhantomCanaryConfig {
+    /// `repeat_window_seconds`, a day at most.
+    pub(crate) fn repeat_window(&self) -> std::time::Duration {
+        const DAY: u64 = 24 * 60 * 60;
+        std::time::Duration::from_secs(self.repeat_window_seconds.min(DAY))
+    }
 }
 
 /// Configuration for the opt-in GAIE one-shot archive commands.
@@ -588,10 +610,11 @@ impl Default for PronounConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct NameplateConfig {
-    /// Enables nameplate lookups for bot users.
+    /// Turns lookups for bot users off while keeping `url`.
     pub enabled: bool,
-    /// URL to fetch nameplates.yaml from. Defaults to the project's nameplates repository.
-    pub url: String,
+    /// URL to fetch nameplates.yaml from, without credentials. There is no
+    /// default, so nameplates are off until this is set (#374).
+    pub url: Option<String>,
     /// Bot user IDs excluded from nameplate enrichment.
     #[serde(deserialize_with = "deserialize_id_vec")]
     pub exclude_for: Vec<u64>,
@@ -605,11 +628,21 @@ impl Default for NameplateConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            url: crate::nameplates::DEFAULT_NAMEPLATES_URL.to_string(),
+            url: None,
             exclude_for: Vec::new(),
             deadline_ms: 500,
             cache_ttl_seconds: 3600,
         }
+    }
+}
+
+impl NameplateConfig {
+    /// The URL to fetch from, or `None` when nameplates are off.
+    pub(crate) fn source(&self) -> Option<&str> {
+        self.url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| self.enabled && !url.is_empty())
     }
 }
 
@@ -995,10 +1028,12 @@ impl Default for PreSendConfig {
 pub struct AccessConfig {
     pub dm_policy: DmPolicy,
     pub allow_from: Vec<String>,
-    /// Identity-level (global) ignore list. A user whose ID appears here has
-    /// their content filtered everywhere — every channel and DM, any message
-    /// age — and a reply to one of their messages is filtered too. This is a
-    /// blocklist: it overrides `allow_from`. Mirrors `allow_from` structurally
+    /// Identity-level (global) ignore list. Nothing by a user whose ID appears
+    /// here is delivered, in any channel or DM and at any message age, nor is a
+    /// reply to one of their messages. The read tools still show it. This is a
+    /// blocklist: it overrides `allow_from`. It also covers messages from a
+    /// generic webhook the user made (#484), and drops a forward whose original
+    /// author is on it or can't be found (#373). Mirrors `allow_from` structurally
     /// and rides the same ConfigRuntime reload path.
     #[serde(default)]
     pub ignore_from: Vec<String>,
@@ -1099,7 +1134,6 @@ impl Default for TrustedWebhookCreators {
 }
 
 /// How to handle DMs from users not in `allow_from`.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DmPolicy {
@@ -1131,6 +1165,9 @@ pub struct ChannelConfig {
     /// When non-empty, a PK-proxied message whose member UUID matches is admitted.
     #[serde(default)]
     pub allow_pk_members: Vec<String>,
+    /// User IDs whose messages arrive without a mention while
+    /// `require_mention` is on. Every other rule still applies to them.
+    pub mention_exempt: Vec<String>,
     /// Per-channel coalescing delay for channel events (milliseconds).
     /// When > 0, channel events (messages, edits, deletes, reactions) are
     /// buffered and flushed after this delay. Non-channel events (traces,
@@ -1148,6 +1185,7 @@ impl Default for ChannelConfig {
             allow_from: Vec::new(),
             allow_pk_systems: Vec::new(),
             allow_pk_members: Vec::new(),
+            mention_exempt: Vec::new(),
             delivery_delay_ms: None,
         }
     }
@@ -1161,7 +1199,6 @@ pub struct MentionConfig {
 }
 
 /// When to include the preamble in delivered events.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PreambleMode {
@@ -1271,8 +1308,7 @@ impl Default for DeliveryConfig {
 }
 
 /// Which messages to thread chunked replies to.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyToMode {
     /// Reply to the first message in a chunk sequence.
@@ -1285,8 +1321,7 @@ pub enum ReplyToMode {
 }
 
 /// How to split long messages.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ChunkMode {
     /// Split at `\n\n`, then `\n`, then space, then hard cut.
@@ -1332,14 +1367,41 @@ pub struct VoiceConfig {
 #[serde(default)]
 pub struct RateLimitTomlConfig {
     pub enabled: bool,
-    /// Default tokens per window.
+    /// Default tokens per window. At least 1.
+    #[serde(deserialize_with = "deserialize_max_tokens")]
     pub max_tokens: Option<u32>,
-    /// Default window duration in seconds.
+    /// Default window duration in seconds. At most `MAX_SCOPE_SECS`.
+    #[serde(deserialize_with = "deserialize_scope_secs")]
     pub window_secs: Option<u64>,
-    /// Default cooldown duration in seconds.
+    /// Default cooldown duration in seconds. At most `MAX_SCOPE_SECS`.
+    #[serde(deserialize_with = "deserialize_scope_secs")]
     pub cooldown_secs: Option<u64>,
     /// Default overflow policy: "drop" or "buffer".
     pub overflow: Option<String>,
+}
+
+fn deserialize_max_tokens<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u32>::deserialize(deserializer)?;
+    if value == Some(0) {
+        return Err(D::Error::custom("rate_limit.max_tokens must be at least 1"));
+    }
+    Ok(value)
+}
+
+fn deserialize_scope_secs<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u64>::deserialize(deserializer)?;
+    if value.is_some_and(|secs| secs > MAX_SCOPE_SECS) {
+        return Err(D::Error::custom(format!(
+            "rate_limit.window_secs and rate_limit.cooldown_secs must be at most {MAX_SCOPE_SECS}"
+        )));
+    }
+    Ok(value)
 }
 
 impl RateLimitTomlConfig {
@@ -1386,6 +1448,32 @@ impl RateLimitTomlConfig {
             individuals: std::collections::HashMap::new(),
             channels: std::collections::HashMap::new(),
         }
+    }
+}
+
+/// The channels that have more than one `[[channels]]` entry. The last entry is
+/// the one enforced.
+fn repeated_channels(channels: &[ChannelConfig]) -> BTreeSet<u64> {
+    let mut seen = BTreeSet::new();
+    channels
+        .iter()
+        .filter_map(|channel| channel.id.parse::<u64>().ok())
+        .filter(|id| !seen.insert(*id))
+        .collect()
+}
+
+/// Warns about each repeated channel once per process, not on every reload.
+fn warn_repeated_channels(channels: &[ChannelConfig]) {
+    static WARNED: std::sync::Mutex<BTreeSet<u64>> = std::sync::Mutex::new(BTreeSet::new());
+    let repeated = repeated_channels(channels);
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for channel in repeated.into_iter().filter(|id| warned.insert(*id)) {
+        tracing::warn!(
+            channel,
+            "this channel has more than one [[channels]] entry; only the last is enforced, so keep one"
+        );
     }
 }
 
@@ -1442,6 +1530,8 @@ pub struct ChannelPolicy {
     pub allow_pk_systems: HashSet<String>,
     /// PluralKit member UUIDs allowed on this channel.
     pub allow_pk_members: HashSet<String>,
+    /// User IDs that `require_mention` doesn't apply to. Not an identity filter.
+    pub mention_exempt: HashSet<u64>,
     /// Per-channel coalescing delay (milliseconds). 0 = immediate.
     pub delivery_delay_ms: u64,
     /// True when any raw user/system/member selector was specified, even if
@@ -1498,6 +1588,7 @@ impl LoadedConfig {
         let admin_ids = parse_id_set(&raw.access.admins);
         let trusted_webhook_creators =
             TrustedWebhookCreators::from_raw(&raw.access.trusted_webhook_creators);
+        warn_repeated_channels(&raw.channels);
         let channel_policies: HashMap<u64, ChannelPolicy> = raw
             .channels
             .iter()
@@ -1516,7 +1607,8 @@ impl LoadedConfig {
                             } else {
                                 tracing::warn!(
                                     channel = %ch.id,
-                                    coordinate = %name,
+                                    field = "coordinate",
+                                    len = name.len(),
                                     "channel coordinate names an unknown [coordination] block; replies will not be coordinated"
                                 );
                                 None
@@ -1533,6 +1625,7 @@ impl LoadedConfig {
                             "allow_pk_members",
                             &ch.id,
                         ),
+                        mention_exempt: parse_id_set(&ch.mention_exempt),
                         delivery_delay_ms: ch
                             .delivery_delay_ms
                             .unwrap_or(raw.delivery.delivery_delay_ms),
@@ -1897,8 +1990,24 @@ static CONFIG: std::sync::LazyLock<watch::Sender<Arc<LoadedConfig>>> =
     });
 
 /// Observe published configuration changes without polling or a second reader.
+///
+/// A long-lived task keeps this handle and reads a setting when it needs it.
+/// A copy made at startup would miss later edits.
 pub(crate) fn subscribe_config() -> watch::Receiver<Arc<LoadedConfig>> {
     CONFIG.subscribe()
+}
+
+/// A configuration that differs from the default only in its preamble settings.
+#[cfg(test)]
+pub(crate) fn test_preamble_config(mode: PreambleMode, template: &str) -> Arc<LoadedConfig> {
+    Arc::new(LoadedConfig::from_raw(Config {
+        delivery: DeliveryConfig {
+            preamble_mode: mode,
+            preamble_template: PreambleTemplate::new(template),
+            ..DeliveryConfig::default()
+        },
+        ..Config::default()
+    }))
 }
 
 #[cfg(test)]
@@ -2028,29 +2137,6 @@ fn sweep_temp_siblings(config_path: &Utf8Path) -> usize {
         }
     }
     swept
-}
-
-/// One-line, snippet-free rendering of a TOML parse error for surfaces that
-/// may be stored or forwarded (startup errors, recovery notes): the error
-/// type and location line, plus the parser's first message line — never the
-/// quoted source line, which for `config.toml` can carry the Discord token.
-///
-/// Deliberately local: the general parse-error-snippet class across the
-/// codebase is #371's lane (central redaction), not this function's.
-fn sanitize_toml_error(error: &toml::de::Error) -> String {
-    let display = error.to_string();
-    let location = display
-        .lines()
-        .next()
-        .unwrap_or("TOML parse error")
-        .trim()
-        .to_owned();
-    let message = error.message().lines().next().unwrap_or("").trim();
-    if message.is_empty() || location.contains(message) {
-        location
-    } else {
-        format!("{location}: {message}")
-    }
 }
 
 /// fsyncs the parent directory of `path`, making a completed link/rename
@@ -2412,6 +2498,8 @@ impl ConfigRuntime {
     /// disk read and held across the publish. File I/O runs on the blocking
     /// pool so fsync stalls never park the async runtime.
     pub async fn reload(&self) -> (LoadedConfig, Option<String>) {
+        #[cfg(test)]
+        assert_config_guard_held();
         let runtime = Self::new(self.state_dir.clone());
         // Once the writer is taken, the blocking reload owns it: dropping the
         // caller cannot release the writer before the reload finishes.
@@ -2462,7 +2550,7 @@ impl ConfigRuntime {
     fn load_locked(
         &self,
         config_path: &Utf8Path,
-    ) -> Result<(LoadedConfig, Option<String>), toml::de::Error> {
+    ) -> Result<(LoadedConfig, Option<String>), ConfigParseError> {
         match try_load_config(config_path) {
             Ok((raw, snapshot)) => Ok(self.finish(config_path, raw, None, Some(snapshot))),
             Err(ConfigError::NotFound { .. }) => match write_default_config(config_path) {
@@ -2503,6 +2591,8 @@ impl ConfigRuntime {
         &self,
         no_lkg_policy: NoLkgPolicy,
     ) -> Result<(LoadedConfig, Option<String>), StartupConfigError> {
+        #[cfg(test)]
+        assert_config_guard_held();
         let _writer = CONFIG_WRITER.lock().await;
         let config_path = config_path(&self.state_dir);
         // Crash hygiene: leftover unique temp siblings from a previous
@@ -2523,10 +2613,7 @@ impl ConfigRuntime {
         match no_lkg_policy {
             NoLkgPolicy::FailStartup => Err(StartupConfigError::InvalidConfigNoLkg {
                 path: config_path.clone(),
-                // Sanitized one-liner: this string is stored on the
-                // typed error and may be forwarded; it must never
-                // embed a source-line snippet of the config.
-                parse_error: sanitize_toml_error(&e),
+                parse_error: e.to_string(),
             }),
             NoLkgPolicy::RegenerateDefaults => {
                 // Quarantine first: the bad file may hold the only
@@ -2536,14 +2623,10 @@ impl ConfigRuntime {
                 if let Err(qe) = quarantine_canonical(&config_path) {
                     tracing::warn!(path = %config_path, error = %qe, "failed to quarantine invalid config");
                 }
-                // Sanitized one-liner: this message is returned to
-                // the caller and may be forwarded; it must never
-                // embed a source-line snippet of the config.
                 let msg = match write_default_config(&config_path) {
                     Ok(durability_error) => {
                         let base = format!(
-                            "config parse error: {}; regenerated default config (the Discord token cannot be regenerated)",
-                            sanitize_toml_error(&e)
+                            "config parse error: {e}; regenerated default config (the Discord token cannot be regenerated)"
                         );
                         match durability_error {
                             None => base,
@@ -2555,8 +2638,7 @@ impl ConfigRuntime {
                     Err(we) => {
                         tracing::warn!(path = %config_path, error = %we, "failed to write regenerated default config");
                         format!(
-                            "config parse error: {}; writing the regenerated default config failed: {we}",
-                            sanitize_toml_error(&e)
+                            "config parse error: {e}; writing the regenerated default config failed: {we}"
                         )
                     }
                 };
@@ -2627,7 +2709,7 @@ impl ConfigRuntime {
     fn recover_and_finish(
         &self,
         config_path: &Utf8Path,
-        parse_error: &toml::de::Error,
+        parse_error: &ConfigParseError,
     ) -> Option<(LoadedConfig, Option<String>)> {
         let durability_error = match restore_from_lkg(config_path) {
             Ok(RestoreOutcome::Applied(durability_error)) => durability_error,
@@ -2657,12 +2739,8 @@ impl ConfigRuntime {
                 return None;
             }
         };
-        // Sanitized one-liner: the recovery note is returned to callers
-        // (watcher notifications, MCP tool results) and must never embed a
-        // source-line snippet of the quarantined config.
         let mut note = format!(
-            "config parse error: {}; the invalid file was quarantined to {} and the canonical restored from last-known-good",
-            sanitize_toml_error(parse_error),
+            "config parse error: {parse_error}; the invalid file was quarantined to {} and the canonical restored from last-known-good",
             quarantine_path(config_path),
         );
         if let Some(error) = durability_error {
@@ -2699,6 +2777,8 @@ impl ConfigRuntime {
     where
         F: FnOnce(&mut ConfigStore) -> Result<(), BoxError> + Send + 'static,
     {
+        #[cfg(test)]
+        assert_config_guard_held();
         let state_dir = self.state_dir.clone();
         // Cancellation safety is ownership, not caller discipline: once the
         // writer is taken, the blocking mutation owns it until every effect
@@ -2713,7 +2793,7 @@ impl ConfigRuntime {
 
                 // Validate and compose before touching disk. The sidecar is
                 // merged at the same boundary as reload.
-                let raw: Config = toml::from_str(&serialized)?;
+                let raw = Config::parse(&serialized)?;
                 let sidecar_entries = load_sidecar_for(&config_path, &raw)?;
                 let loaded = compose_candidate(raw, sidecar_entries, &NEXT_CONFIG_GENERATION)?;
                 let persisted = persist_canonical(&config_path, serialized.as_bytes())?;
@@ -2784,10 +2864,8 @@ pub enum ReadOnlyConfigError {
 /// with a read-only home (`dione-send`, #426). Long-lived seats keep using
 /// [`reload_config`] / [`ConfigRuntime`], which own the durability story.
 ///
-/// Nothing on this path logs a raw parse/IO error: their `Display` can
-/// embed the offending source line (a `token = "..."` line included), and
-/// one-shot callers treat stderr as human-readable but not secret-safe.
-/// A corrupt sidecar is not logged either: the caller reports the error.
+/// Nothing on this path logs an error, a corrupt sidecar's included: the
+/// caller reports it.
 pub fn load_config_readonly(config_path: &Utf8Path) -> Result<LoadedConfig, ReadOnlyConfigError> {
     let (raw, _snapshot) = try_load_config(config_path)?;
     let sidecar_entries =
@@ -2925,7 +3003,7 @@ fn try_load_config(config_path: &Utf8Path) -> Result<(Config, CanonicalSnapshot)
     let permissions = file.metadata()?.permissions();
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
-    let config: Config = toml::from_str(&contents)?;
+    let config = Config::parse(&contents)?;
     Ok((
         config,
         CanonicalSnapshot {
@@ -2938,20 +3016,87 @@ fn try_load_config(config_path: &Utf8Path) -> Result<(Config, CanonicalSnapshot)
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-static CONFIG_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CONFIG_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Serializes tests that publish the process-wide configuration snapshot.
+/// A turn at the process-wide configuration snapshot. It puts the defaults
+/// back when dropped, so one test's settings don't reach the next (#1053).
 #[cfg(test)]
-pub(crate) fn config_cache_guard() -> std::sync::MutexGuard<'static, ()> {
-    CONFIG_CACHE_LOCK
+pub(crate) struct ConfigCacheGuard {
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ConfigCacheGuard {
+    fn taken(turn: tokio::sync::MutexGuard<'static, ()>) -> Self {
+        lend_config_guard_to_this_thread();
+        Self { _turn: turn }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ConfigCacheGuard {
+    fn drop(&mut self) {
+        CONFIG.send_replace(Arc::new(LoadedConfig::from_raw(Config::default())));
+        config_cache_holders().clear();
+    }
+}
+
+/// The threads that may publish: the one that took the guard, and any it was
+/// lent to.
+#[cfg(test)]
+static CONFIG_CACHE_HOLDERS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn config_cache_holders() -> std::sync::MutexGuard<'static, Vec<std::thread::ThreadId>> {
+    CONFIG_CACHE_HOLDERS
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Lets this thread publish until the guard is dropped. For the workers of a
+/// multi-thread runtime that the test holding the guard builds
+/// (`on_thread_start`).
+#[cfg(test)]
+pub(crate) fn lend_config_guard_to_this_thread() {
+    config_cache_holders().push(std::thread::current().id());
+}
+
+/// Fails a test that publishes the config without the guard (#1053), even
+/// while another test holds it. Called where a publication is asked for, since
+/// the publication itself runs on the writer's thread.
+///
+/// Not caught: a test that only reads the config without the guard. A panic in
+/// a spawned task fails the test only if the test notices the task's end.
+#[cfg(test)]
+fn assert_config_guard_held() {
+    let thread = std::thread::current();
+    assert!(
+        config_cache_holders().contains(&thread.id()),
+        "test `{}` publishes the config without config_cache_guard (#1053)",
+        thread.name().unwrap_or("unnamed thread"),
+    );
+}
+
+/// Serializes tests that publish the process-wide configuration snapshot, or
+/// that need the defaults in it. Outside a runtime only; an async test takes
+/// [`config_cache_guard_async`].
+#[cfg(test)]
+pub(crate) fn config_cache_guard() -> ConfigCacheGuard {
+    ConfigCacheGuard::taken(CONFIG_CACHE_LOCK.blocking_lock())
+}
+
+/// [`config_cache_guard`] for async tests, which hold it across `await`.
+#[cfg(test)]
+pub(crate) async fn config_cache_guard_async() -> ConfigCacheGuard {
+    ConfigCacheGuard::taken(CONFIG_CACHE_LOCK.lock().await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter};
+    use std::{fs, time::Instant};
     use tempfile::TempDir;
 
     #[test]
@@ -3093,7 +3238,85 @@ mod tests {
         let error =
             startup_load_now(&ConfigRuntime::new(state_dir), NoLkgPolicy::FailStartup).unwrap_err();
         let StartupConfigError::InvalidConfigNoLkg { parse_error, .. } = error;
-        assert!(parse_error.contains("v2") && parse_error.contains("v3"));
+        assert_eq!(
+            parse_error,
+            "TOML parse error at line 2, column 27: unknown variant"
+        );
+    }
+
+    const PERIAPSIS_OFF: &str = "[plugins]\noff = ['periapsis']\n";
+    /// A `[periapsis]` section that is refused while Periapsis is on: the key
+    /// is `turn_timeout_secs`.
+    const BROKEN_PERIAPSIS: &str = "[periapsis]\nturn_timeout = 30\n";
+
+    #[test]
+    fn a_plugin_turned_off_keeps_its_broken_section_on_every_load_path() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        fs::write(&path, format!("{PERIAPSIS_OFF}{BROKEN_PERIAPSIS}")).unwrap();
+        let runtime = ConfigRuntime::new(state_dir.clone());
+
+        let (_, warning) = startup_load_now(&runtime, NoLkgPolicy::FailStartup).unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        let (_, error) = reload_now(&runtime);
+        assert!(error.is_none(), "{error:?}");
+        single_thread_rt()
+            .block_on(runtime.mutate(|editor| editor.ensure_in_allow_from("42")))
+            .unwrap();
+        let sent = crate::oneshot::load_config_for_send(&path).unwrap();
+        assert_eq!(sent.access.allow_from, ["42"]);
+
+        // Turning it off keeps its settings, in the file and in last-known-good.
+        for kept in [path.clone(), lkg_path(&path)] {
+            let text = fs::read_to_string(&kept).unwrap();
+            assert!(text.contains("turn_timeout = 30"), "{kept}: {text}");
+        }
+    }
+
+    #[cfg(feature = "periapsis")]
+    #[test]
+    fn a_plugin_turned_on_again_is_checked_before_last_known_good_is_replaced() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        let off = format!("{PERIAPSIS_OFF}{BROKEN_PERIAPSIS}");
+        fs::write(&path, &off).unwrap();
+        let runtime = ConfigRuntime::new(state_dir);
+        startup_load_now(&runtime, NoLkgPolicy::FailStartup).unwrap();
+
+        fs::write(&path, BROKEN_PERIAPSIS).unwrap();
+        let (_, error) = reload_now(&runtime);
+        assert!(error.is_some(), "a plugin that is on refuses its section");
+        assert_eq!(fs::read_to_string(lkg_path(&path)).unwrap(), off);
+    }
+
+    #[test]
+    fn a_name_in_off_that_is_not_a_plugin_drops_no_section() {
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        fs::write(
+            &path,
+            "[plugins]\noff = ['access', 'not-a-plugin']\n[access]\nallow_from = ['42']\n",
+        )
+        .unwrap();
+        let (config, _) = try_load_config(&path).unwrap();
+        assert_eq!(config.access.allow_from, ["42"]);
+    }
+
+    #[test]
+    fn a_refused_value_keeps_its_kind_and_position_beside_a_plugin_switch() {
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        let text = format!("{PERIAPSIS_OFF}[delivery]\nevidence_marker_version = 'v4'\n");
+        fs::write(&path, &text).unwrap();
+        let Err(ConfigError::Parse(error)) = try_load_config(&path) else {
+            panic!("an unknown marker version must be a parse error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "TOML parse error at line 4, column 27: unknown variant"
+        );
     }
 
     fn temp_state_dir() -> (TempDir, Utf8PathBuf) {
@@ -3471,6 +3694,7 @@ mod tests {
         fs::write(config_path.as_std_path(), b"").unwrap();
         let runtime = Arc::new(ConfigRuntime::new(state_dir.clone()));
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .on_thread_start(lend_config_guard_to_this_thread)
             .worker_threads(2)
             .enable_all()
             .build()
@@ -3696,6 +3920,7 @@ mod tests {
         fs::write(config_path.as_std_path(), b"").unwrap();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .on_thread_start(lend_config_guard_to_this_thread)
             .worker_threads(4)
             .enable_all()
             .build()
@@ -3857,6 +4082,7 @@ mod tests {
         fs::write(config_path.as_std_path(), VALID_DROP.as_bytes()).unwrap();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .on_thread_start(lend_config_guard_to_this_thread)
             .worker_threads(4)
             .enable_all()
             .build()
@@ -3947,6 +4173,7 @@ mod tests {
         fs::write(config_path.as_std_path(), b"").unwrap();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .on_thread_start(lend_config_guard_to_this_thread)
             .worker_threads(4)
             .enable_all()
             .build()
@@ -4791,8 +5018,7 @@ mod tests {
     /// (`StartupConfigError::InvalidConfigNoLkg.parse_error`) and the
     /// recovery note are sanitized one-liners — error location retained,
     /// source-line snippet (which can carry the Discord token) never
-    /// embedded. The broader parse-error-snippet class is #371's lane; see
-    /// the threat model.
+    /// embedded.
     #[test]
     fn startup_error_and_recovery_note_omit_source_snippets() {
         let _cache = config_cache_guard();
@@ -5058,6 +5284,30 @@ enabled = true
     fn test_loaded_config_is_allowed_false_for_unknown_user() {
         let cfg = make_loaded();
         assert!(!cfg.is_allowed(9999), "unknown user must not be allowed");
+    }
+
+    #[test]
+    fn a_channel_with_two_entries_is_reported_and_the_last_is_enforced() {
+        let raw: Config = toml::from_str(
+            "[[channels]]\nid = \"42\"\nrequire_mention = true\n\
+             [[channels]]\nid = \"7\"\n\
+             [[channels]]\nid = \"042\"\nrequire_mention = false\n",
+        )
+        .unwrap();
+        assert_eq!(repeated_channels(&raw.channels), BTreeSet::from([42]));
+        let config = LoadedConfig::from_raw(raw);
+        assert!(!config.channel_policy(42).unwrap().require_mention);
+    }
+
+    /// #374: nothing is fetched until the operator names a source.
+    #[test_case::test_case("", None; "no section")]
+    #[test_case::test_case("[nameplates]\nenabled = true", None; "enabled without a source")]
+    #[test_case::test_case("[nameplates]\nurl = \" \"", None; "blank source")]
+    #[test_case::test_case("[nameplates]\nurl = \"https://example.com/n.yaml\"", Some("https://example.com/n.yaml"); "source")]
+    #[test_case::test_case("[nameplates]\nenabled = false\nurl = \"https://example.com/n.yaml\"", None; "turned off")]
+    fn nameplates_are_off_until_a_source_is_set(text: &str, source: Option<&str>) {
+        let config: Config = toml::from_str(text).unwrap();
+        assert_eq!(config.nameplates.source(), source);
     }
 
     // #369: ignore_from is parsed into ignored_ids and is_ignored answers O(1).
@@ -5684,6 +5934,81 @@ overflow = "buffer"
     }
 
     #[test]
+    fn rate_limit_the_limiter_cannot_run_fails_startup() {
+        let _cache = config_cache_guard();
+        for setting in [
+            "max_tokens = 0",
+            "window_secs = 4611686018427387904",
+            "cooldown_secs = 9223372036854775807",
+        ] {
+            let (_dir, state_dir) = temp_state_dir();
+            fs::write(
+                state_dir.join("config.toml"),
+                format!("[rate_limit]\nenabled = true\n{setting}\n"),
+            )
+            .unwrap();
+
+            let runtime = ConfigRuntime::new(state_dir);
+            let error = startup_load_now(&runtime, NoLkgPolicy::FailStartup).expect_err(setting);
+
+            let StartupConfigError::InvalidConfigNoLkg { parse_error, .. } = error;
+            // The position, not the message: config errors may omit rule text.
+            assert!(
+                parse_error.contains("TOML parse error at line 3, column "),
+                "{setting}: {parse_error}"
+            );
+        }
+    }
+
+    #[test]
+    fn reload_with_zero_max_tokens_keeps_the_last_known_good_rate_limit() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        fs::write(&path, "[rate_limit]\nenabled = true\nmax_tokens = 10\n").unwrap();
+        let (_, error) = reload_config(&state_dir);
+        assert!(error.is_none(), "{error:?}");
+
+        fs::write(&path, "[rate_limit]\nenabled = true\nmax_tokens = 0\n").unwrap();
+        let (recovered, error) = reload_config(&state_dir);
+
+        let error = error.expect("max_tokens = 0 must be reported");
+        assert!(
+            error.contains("TOML parse error at line 3, column "),
+            "{error}"
+        );
+        assert_eq!(recovered.rate_limit_runtime().default.max_tokens, 10);
+    }
+
+    #[test]
+    fn rate_limit_at_the_edge_of_its_range_loads_and_limits() {
+        let raw: Config = toml::from_str(
+            r#"
+[rate_limit]
+enabled = true
+max_tokens = 1
+window_secs = 4611686018427387903
+cooldown_secs = 4611686018427387903
+"#,
+        )
+        .unwrap();
+        let loaded = LoadedConfig::from_raw(raw);
+        let mut limiter = RateLimiter::new(loaded.rate_limit_runtime().clone());
+        let sender = ParticipantId::new("1");
+        let channel = ChannelRef::new("2");
+        let now = Instant::now();
+
+        assert!(matches!(
+            limiter.check_message(&sender, &channel, &[], now),
+            RateLimitDecision::Allowed { remaining: 0, .. }
+        ));
+        assert!(matches!(
+            limiter.check_message(&sender, &channel, &[], now),
+            RateLimitDecision::Denied { .. }
+        ));
+    }
+
+    #[test]
     fn test_delivery_delay_ms_toml_parses() {
         let _cache = config_cache_guard();
         let (_dir, state_dir) = temp_state_dir();
@@ -6128,6 +6453,40 @@ action = "celebrate"
     }
 
     #[test]
+    fn an_unknown_coordinate_is_logged_without_its_text() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let raw: Config =
+            toml::from_str("[[channels]]\nid = \"42\"\ncoordinate = \"value-canary\"\n")
+                .expect("valid config");
+        let log = Log::default();
+        let writer = log.clone();
+        crate::harness::test_support::ask_every_subscriber();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || LoadedConfig::from_raw(raw));
+
+        assert_eq!(config.channel_policies[&42].coordinate, None);
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("channel=42"), "{log}");
+        assert!(log.contains("unknown [coordination] block"), "{log}");
+        assert!(!log.contains("value-canary"), "{log}");
+    }
+
+    #[test]
     fn bell_provider_alias_defaults_to_scope() {
         let toml = r#"
             [bell_rings]
@@ -6152,75 +6511,6 @@ action = "celebrate"
         "#;
         let config: Config = toml::from_str(toml).expect("valid config");
         assert_eq!(config.bell_rings.providers[0].alias(), "personal");
-    }
-
-    #[test]
-    fn periapsis_section_defaults_and_validates() {
-        let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.periapsis.body, None);
-        assert_eq!(config.periapsis.turn_timeout, TurnTimeout::DEFAULT);
-        assert_eq!(config.periapsis.timeout_notice, None);
-        let config: Config = toml::from_str(
-            "[periapsis]
-body = 'test-body'
-construct = 'TestConstruct'
-turn_timeout_secs = 5
-timeout_notice = 'Sorry, I lost my thread.'",
-        )
-        .unwrap();
-        let periapsis = config.periapsis;
-        assert_eq!(periapsis.body, Some("test-body".parse().unwrap()));
-        assert_eq!(
-            periapsis.construct.as_ref().map(ConstructName::as_str),
-            Some("TestConstruct")
-        );
-        assert_eq!(periapsis.turn_timeout, TurnTimeout::from_secs(5).unwrap());
-        assert_eq!(
-            periapsis.timeout_notice.as_ref().map(TimeoutNotice::as_str),
-            Some("Sorry, I lost my thread.")
-        );
-        let config: Config = toml::from_str("[periapsis]\ntimeout_notice = ''").unwrap();
-        assert_eq!(config.periapsis.timeout_notice, None);
-        let longest = "x".repeat(crate::periapsis::MAX_TIMEOUT_NOTICE_BYTES);
-        let config: Config =
-            toml::from_str(&format!("[periapsis]\ntimeout_notice = '{longest}'")).unwrap();
-        assert_eq!(
-            config
-                .periapsis
-                .timeout_notice
-                .as_ref()
-                .map(TimeoutNotice::as_str),
-            Some(longest.as_str())
-        );
-        let refused = RawPeriapsisConfig {
-            timeout_notice: format!("{longest}x"),
-            ..RawPeriapsisConfig::default()
-        };
-        assert_eq!(
-            PeriapsisConfig::try_from(refused).unwrap_err(),
-            PeriapsisConfigError::TimeoutNotice(TimeoutNoticeError::TooLong)
-        );
-        let blank = RawPeriapsisConfig {
-            construct: Some(" ".to_owned()),
-            ..RawPeriapsisConfig::default()
-        };
-        assert_eq!(
-            PeriapsisConfig::try_from(blank).unwrap_err(),
-            PeriapsisConfigError::Construct(BlankConstructName)
-        );
-        assert!(
-            toml::from_str::<Config>(&format!("[periapsis]\ntimeout_notice = '{longest}x'"))
-                .is_err()
-        );
-        for refused in [
-            "[periapsis]\nbody = 'Test Body'",
-            "[periapsis]\nconstruct = ' '",
-            "[periapsis]\nturn_timeout_secs = 0",
-            "[periapsis]\nturn_timeout_secs = 3601",
-            "[periapsis]\nunknown = true",
-        ] {
-            assert!(toml::from_str::<Config>(refused).is_err(), "{refused}");
-        }
     }
 
     #[test]

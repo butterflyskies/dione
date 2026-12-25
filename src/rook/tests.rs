@@ -238,6 +238,7 @@ fn event(id: &str, content: &str) -> RetainedObservation {
                 Availability::Known(None),
                 Availability::Unavailable(UnavailableReason::NotReported),
                 Availability::Known(Vec::new()),
+                Availability::Unavailable(UnavailableReason::Unsupported),
                 ObservationExtent::new(ObservationOrigin::GatewayCreate),
             ),
         ),

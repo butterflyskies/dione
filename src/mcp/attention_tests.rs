@@ -50,6 +50,8 @@ struct WireRequest {
 }
 struct NetworkState {
     messages: BTreeMap<(u64, u64), Value>,
+    /// The nickname of user 7 in the server. Without one, member requests fail.
+    nickname: Option<String>,
     requests: Vec<WireRequest>,
     provider_status: u16,
     provider_body: Option<String>,
@@ -76,6 +78,7 @@ impl Network {
         let address = listener.local_addr().unwrap();
         let state = Arc::new(SyncMutex::new(NetworkState {
             messages: BTreeMap::new(),
+            nickname: None,
             requests: Vec::new(),
             provider_status: 200,
             provider_body: None,
@@ -297,6 +300,14 @@ async fn serve_request(mut stream: TcpStream, state: Arc<SyncMutex<NetworkState>
                         ),
                     }
                 }
+                ("GET", ["guilds", "500", "members", "7"]) if state.nickname.is_some() => (
+                    200,
+                    json!({"user": {"id": "7", "username": "fixture", "avatar": null},
+                    "nick": state.nickname, "roles": [], "joined_at": null,
+                    "deaf": false, "mute": false, "flags": 0})
+                    .to_string(),
+                    None,
+                ),
                 ("POST", ["channels", _, "messages"]) => (
                     state.notice_status,
                     wire_message(channel, 9_999, body["content"].as_str().unwrap_or(""))
@@ -1001,6 +1012,86 @@ fn timeout_and_metadata_failure_leave_direct_and_ambient_baseline_delivery_live(
             ["401", "402"]
         );
         assert_eq!(fixture.network.provider_requests().len(), 0);
+    });
+}
+
+/// TC-08: a shown embed keeps a message away from the provider, as an attachment does.
+#[test]
+fn shown_embeds_are_refused_for_the_attention_provider() {
+    scenario(|| async {
+        let mut fixture = Fixture::new(AttentionMode::On).await;
+        for (id, kind) in [(510, "rich"), (511, "link")] {
+            fixture
+                .network
+                .insert(100, id, "prompt embed evidence", None);
+            fixture
+                .network
+                .state
+                .lock()
+                .messages
+                .get_mut(&(100, id))
+                .unwrap()["embeds"] = json!([{
+                "type": kind, "title": "embed-only evidence",
+                "url": "https://unresolved.invalid/evidence"
+            }]);
+        }
+        let before = fixture.network.provider_requests().len();
+        let event = fixture.event(100, 510).await;
+        assert_eq!(event.embeds.len(), 1);
+        assert!(fixture.dispatch(event).await.is_none());
+        assert_eq!(fixture.network.provider_requests().len(), before);
+        assert!(fixture.attention.health().last_unknown.is_some());
+
+        // A link unfurl is not a shown embed, so the same message is judged.
+        let event = fixture.event(100, 511).await;
+        assert!(event.embeds.is_empty());
+        assert!(fixture.dispatch(event).await.is_some());
+        let requests = fixture.network.provider_requests();
+        assert!(requests.len() > before);
+        assert!(!json!(requests).to_string().contains("embed-only evidence"));
+    });
+}
+
+/// R-06: a reply ancestor with a shown embed is refused like an attached one.
+#[test]
+fn shown_embed_on_a_reply_ancestor_stops_the_provider_chain() {
+    scenario(|| async {
+        let mut fixture = Fixture::new(AttentionMode::On).await;
+        for (parent, child, kind) in [(520, 521, "rich"), (522, 523, "link")] {
+            fixture
+                .network
+                .insert(100, parent, &format!("ancestor words {kind}"), None);
+            fixture
+                .network
+                .state
+                .lock()
+                .messages
+                .get_mut(&(100, parent))
+                .unwrap()["embeds"] = json!([{"type": kind, "title": "embed-only evidence"}]);
+            fixture
+                .network
+                .insert(100, child, "prompt reply to embed", Some((100, parent)));
+        }
+        let record = fixture
+            .dispatch(fixture.event(100, 521).await)
+            .await
+            .unwrap();
+        assert_eq!(record.hypothetical, Admission::Unknown);
+        assert!(
+            !json!(fixture.network.provider_requests())
+                .to_string()
+                .contains("ancestor words rich")
+        );
+
+        // A link unfurl on the ancestor is not a shown embed, so the chain is judged.
+        let record = fixture
+            .dispatch(fixture.event(100, 523).await)
+            .await
+            .unwrap();
+        assert_ne!(record.hypothetical, Admission::Unknown);
+        let requests = json!(fixture.network.provider_requests()).to_string();
+        assert!(requests.contains("ancestor words link"), "{requests}");
+        assert!(!requests.contains("embed-only evidence"));
     });
 }
 
@@ -1773,5 +1864,67 @@ fn fresh_ledger_disallowed_bot_ancestor_is_not_exported_or_derived() {
                 .unwrap()
                 .contains(bot_text)
         );
+    });
+}
+
+/// #1032: a recovered message names its sender as live delivery does.
+#[test]
+fn a_recovered_message_names_its_sender_by_nickname_then_global_name_then_username() {
+    scenario(|| async {
+        let fixture = Fixture::new(AttentionMode::Off).await;
+        for (id, nickname, global_name, expected) in [
+            (
+                920,
+                Some("Server\u{200B} Name"),
+                Some("Global Name"),
+                "Server Name",
+            ),
+            (921, None, Some("Global\u{200B} Name"), "Global Name"),
+            (922, None, None, "fixture"),
+        ] {
+            fixture.network.insert(100, id, "synthetic text", None);
+            {
+                let mut state = fixture.network.state.lock();
+                state.nickname = nickname.map(str::to_owned);
+                let message = state.messages.get_mut(&(100, id)).unwrap();
+                message["author"]["global_name"] = json!(global_name);
+            }
+            assert_eq!(fixture.event(100, id).await.user, expected);
+        }
+    });
+}
+
+/// #1006: a recovered forward isn't a reply, even to a message in its own channel.
+#[test]
+fn a_recovered_forward_is_not_a_reply() {
+    scenario(|| async {
+        let fixture = Fixture::new(AttentionMode::Off).await;
+        fixture
+            .network
+            .insert(100, 931, "a reply", Some((100, 930)));
+        assert_eq!(
+            fixture.event(100, 931).await.reply_to_message_id,
+            Some(MessageId::new(930))
+        );
+
+        let mut forward = wire_message(100, 932, "");
+        forward["message_reference"] = json!({
+            "type": 1, "channel_id": "100", "message_id": "930", "guild_id": "500",
+        });
+        forward["message_snapshots"] = json!([{"message": {
+            "type": 0, "content": "forwarded words",
+            "timestamp": "2026-09-21T09:00:00.000Z", "edited_timestamp": null,
+            "mentions": [], "mention_roles": [], "attachments": [], "embeds": [],
+            "flags": 0, "components": [],
+        }}]);
+        fixture
+            .network
+            .state
+            .lock()
+            .messages
+            .insert((100, 932), forward);
+        let recovered = fixture.event(100, 932).await;
+        assert_eq!(recovered.reply_to_message_id, None);
+        assert_eq!(recovered.forwarded.unwrap().text, "forwarded words");
     });
 }

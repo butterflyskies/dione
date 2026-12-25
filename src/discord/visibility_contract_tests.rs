@@ -906,12 +906,12 @@ async fn channel_metadata_carries_decimal_bitfields_and_thread_parent() {
     ])
     .await;
     for expected in [
-        json!({"id":"42","name":"channel","kind":"guild","permission_overwrites":[
+        json!({"id":"42","guild_id":"7","name":"channel","kind":"guild","permission_overwrites":[
             {"type":"role","id":"11","allow":"1024","deny":"2048"},
             {"type":"member","id":"22","allow":"0","deny":"17179870208"}
         ]}),
-        json!({"id":"42","name":"channel","kind":"guild","permission_overwrites":[],"parent_id":"41"}),
-        json!({"id":"42","name":"channel","kind":"guild","permission_overwrites":[]}),
+        json!({"id":"42","guild_id":"7","name":"channel","kind":"guild","permission_overwrites":[],"parent_id":"41"}),
+        json!({"id":"42","guild_id":"7","name":"channel","kind":"guild","permission_overwrites":[]}),
     ] {
         assert_eq!(
             introspection_wire::channel(introspection::get_channel(&ctx, ChannelId::new(42)).await),

@@ -84,8 +84,12 @@ a button for a long-expired permission request.
 **Impact:** Low. Claude Code times out on its side. Stale responses are no-ops.
 
 **Mitigations:**
-- Periodic sweep of pending permissions map (R-39, 5-minute interval)
-- Unknown request_id responses are silently ignored
+- Nothing expires a request: it stays pending until an admin answers it or Dione
+  stops. The 5-minute sweep (R-39) was removed in #82, because it took the
+  buttons away while the session was still waiting
+- A click is used only by the process that posted the button, and only while
+  the request is pending. Any other click is logged and never reaches a session,
+  and the person who clicked is told (#98)
 
 ### 6. Queue Persistence TOCTOU (NEW)
 

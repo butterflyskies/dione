@@ -831,7 +831,7 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
         "cancel-in-progress: ${{ forgejo.ref_name != 'main' && forgejo.ref_name != 'develop' }}";
     assert!(workflow.contains(protected_runs));
     assert!(!workflow.contains("\n  workflow_dispatch:"));
-    assert_eq!(workflow.matches("toolchain: \"1.98.0\"").count(), 7);
+    assert_eq!(workflow.matches("toolchain: \"1.98.0\"").count(), 8);
     assert!(!workflow.contains("1.95.0"));
     assert!(workflow.contains("cargo +1.98.0 check --workspace --all-targets --locked"));
     assert!(!workflow.contains("toolchain: stable"));
@@ -968,7 +968,7 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
     assert!(release_tag.contains("fetch-depth: 0"));
     assert!(release_tag.contains("ref: ${{ forgejo.sha }}"));
     assert_eq!(workflow.matches("persist-credentials: true").count(), 0);
-    assert_eq!(workflow.matches("persist-credentials: false").count(), 12);
+    assert_eq!(workflow.matches("persist-credentials: false").count(), 13);
     assert!(release_tag.contains("persist-credentials: false"));
     assert!(!release_tag.contains("token:"));
     assert!(!release_tag.contains("contents: write"));
@@ -1127,6 +1127,26 @@ fn github_native_build_rejects_targeted_or_moved_build_steps() {
         .1;
     assert!(msrv_job.contains(&format!("{msrv_step}{build_step}")));
     assert!(!github_native_build_contract(&commented_msrv));
+}
+
+/// #623: a pull request can't change what checks its release metadata.
+#[test]
+fn release_metadata_is_checked_by_the_base_branch() {
+    let workflow = include_str!("../.forgejo/workflows/release-metadata.yml");
+    assert!(workflow.contains("on:\n  pull_request_target:\n"));
+    assert!(!workflow.contains("\n  pull_request:\n"));
+    assert!(workflow.contains("ref: ${{ forgejo.event.pull_request.base.ref }}"));
+    assert_eq!(workflow.matches("uses: ").count(), 1);
+    assert_eq!(workflow.matches("run: ").count(), 1);
+    assert!(workflow.contains("run: sh .forgejo/scripts/release-metadata.sh"));
+
+    let script = include_str!("../.forgejo/scripts/release-metadata.sh");
+    for command in ["git checkout", "git switch", "git reset", "git worktree"] {
+        assert!(
+            !script.contains(command),
+            "the head must stay data: {command}"
+        );
+    }
 }
 
 #[test]
@@ -1776,6 +1796,34 @@ fn release_prs_into_main_move_unreleased_and_feature_prs_leave_the_version() {
             .success(),
         "the release push to main passes"
     );
+    // The lockfile has to stay and give the root package the new version.
+    for (name, lockfile, refusal) in [
+        (
+            "stale-lockfile",
+            Some("version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n"),
+            "does not give the root package that version",
+        ),
+        (
+            "deleted-lockfile",
+            None,
+            "a release can't remove Cargo.lock",
+        ),
+    ] {
+        checkout(name, &release);
+        match lockfile {
+            Some(text) => fs::write(root.join("Cargo.lock"), text),
+            None => fs::remove_file(root.join("Cargo.lock")),
+        }
+        .expect("fixture lockfile must change");
+        let head = commit_fixture(root, name);
+        let output = run_release_hygiene_into_main(root, &feature, &head);
+        assert_eq!(output.status.code(), Some(1), "{name}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains(refusal),
+            "{name}: {}",
+            stdout(&output)
+        );
+    }
     for refused in ["0.2.0", "0.1.5", "v0.3.0", "banana"] {
         assert!(
             !run_prepare_release(root, refused).status.success(),

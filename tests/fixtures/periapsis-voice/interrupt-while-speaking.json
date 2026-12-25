@@ -1,0 +1,28 @@
+{
+  "about": "The person talks over the reply. The record holds only the words that played.",
+  "spoken": [
+    "one two three four",
+    "Yes."
+  ],
+  "steps": [
+    {"by": "link", "does": "opens"},
+    {"by": "person", "says": "count"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 1, "text": "count", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c1", "turn": 1}},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 1}, "text": "one two three four", "result": "accepted"},
+    {"by": "endpoint", "sends": {"type": "say", "conversation": "c1", "turn": 1, "text": "one two three four"}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 1}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c1", "turn": 1}},
+    {"by": "body", "plays": "one two three four", "cut_at": 0.5},
+    {"by": "bridge", "sends": {"type": "interrupt", "conversation": "c1", "turn": 1, "spoken": "one two"}},
+    {"by": "person", "says": "stop"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 2, "text": "stop", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c1", "turn": 2}},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 2}, "text": "Yes.", "result": "accepted"},
+    {"by": "endpoint", "sends": {"type": "say", "conversation": "c1", "turn": 2, "text": "Yes."}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 2}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c1", "turn": 2}},
+    {"by": "body", "plays": "Yes."},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c1", "turn": 2, "spoken": "Yes."}}
+  ]
+}

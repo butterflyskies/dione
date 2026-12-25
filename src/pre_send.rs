@@ -6,11 +6,10 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, RwLock},
 };
 
 /// Whether hook dispositions are observed or enforced.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PipelineMode {
     /// Record findings without changing, redirecting, or stopping output.
@@ -21,7 +20,6 @@ pub enum PipelineMode {
 }
 
 /// The destination kind for an outbound message.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelType {
     Public,
@@ -30,7 +28,6 @@ pub enum ChannelType {
 }
 
 /// The typed destination known before an outbound send reaches Discord.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundDestination {
     Channel(ChannelId),
@@ -296,7 +293,6 @@ impl AuditTrail {
 }
 
 /// Assessment-free disposition returned by one hook.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookDecision {
     Continue,
@@ -352,7 +348,6 @@ pub trait PreSendHook: Send + Sync {
 }
 
 /// Pipeline construction, bypass or fail-closed execution error.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineError {
     InvalidHookName(String),
@@ -460,7 +455,6 @@ impl BypassedPipeline {
 }
 
 /// Final disposition of one pre-send pipeline run.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineOutcome {
     decision: HookDecision,
@@ -516,7 +510,23 @@ fn trace_assessments(feedback: &ConstructFeedback, trail: &AuditTrail, context: 
     }
 }
 
-static INSTALLED_PIPELINE: OnceLock<RwLock<Option<Arc<PreSendPipeline>>>> = OnceLock::new();
+type InstalledPipeline = RwLock<Option<Arc<PreSendPipeline>>>;
+
+#[cfg(not(test))]
+fn with_installed_slot<T>(use_slot: impl FnOnce(&InstalledPipeline) -> T) -> T {
+    static INSTALLED_PIPELINE: InstalledPipeline = RwLock::new(None);
+    use_slot(&INSTALLED_PIPELINE)
+}
+
+/// In this crate's tests each test thread has a slot of its own, so one test's
+/// hooks can't halt or observe another test's send (#1053).
+#[cfg(test)]
+fn with_installed_slot<T>(use_slot: impl FnOnce(&InstalledPipeline) -> T) -> T {
+    thread_local! {
+        static INSTALLED_PIPELINE: InstalledPipeline = const { RwLock::new(None) };
+    }
+    INSTALLED_PIPELINE.with(use_slot)
+}
 
 /// The hooks production runs, in order.
 ///
@@ -559,18 +569,19 @@ pub fn configured_pipeline(
 
 /// Installs or explicitly disables the process-wide outbound pipeline.
 pub fn install_pipeline(pipeline: Option<Arc<PreSendPipeline>>) {
-    *INSTALLED_PIPELINE
-        .get_or_init(|| RwLock::new(None))
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = pipeline;
+    with_installed_slot(|slot| {
+        *slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pipeline;
+    });
 }
 
 fn installed_pipeline() -> Option<Arc<PreSendPipeline>> {
-    INSTALLED_PIPELINE
-        .get_or_init(|| RwLock::new(None))
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    with_installed_slot(|slot| {
+        slot.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    })
 }
 
 /// The installed pipeline when `[pre_send]` enables it.
@@ -1210,6 +1221,7 @@ mod audit_sink_tests {
     /// subscriber and returns the events it emitted.
     fn emitted(text: &str) -> Vec<BTreeMap<String, String>> {
         let captured = Captured::default();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::registry().with(captured.clone());
         tracing::subscriber::with_default(subscriber, || {
             let pipeline = production_pipeline().expect("pipeline builds");

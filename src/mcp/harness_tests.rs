@@ -224,6 +224,8 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
 
 #[tokio::test]
 async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
+    // It reads the shared config, and needs the default delivery delay (#1053).
+    let _configuration = crate::config::config_cache_guard_async().await;
     let received = Arc::new(StdMutex::new(Vec::new()));
     let changed = Arc::new(tokio::sync::Notify::new());
     let connection = HarnessConnection::from_adapter(
@@ -269,6 +271,7 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
             message_id: MessageId::new(20),
             user: "author".into(),
             user_id: serenity::model::id::UserId::new(30),
+            sender_verified: true,
             new_content: "revised".into(),
             timestamp: crate::timestamp::Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,

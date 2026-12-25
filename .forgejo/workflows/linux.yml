@@ -82,6 +82,7 @@ jobs:
           components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --locked --features oneshot-test-seam -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
 
   test:
     name: Tests
@@ -129,6 +130,10 @@ jobs:
       # Production feature set: proves the endpoint-override seam is absent.
       - name: Verify production oneshot behavior
         run: cargo nextest run --workspace --locked --no-fail-fast --test oneshot_send
+      # The full suite already ran. These tests start Dione, read its config, and
+      # load a missing plugin's saved events.
+      - name: Check that Dione works without Periapsis
+        run: cargo nextest run --workspace --locked --no-fail-fast --no-default-features --lib --test startup_cli -E 'binary(startup_cli) | test(/^config::/) | test(plugin)'
       - name: Record storage after production tests
         if: ${{ always() }}
         run: |
@@ -261,6 +266,121 @@ jobs:
           KNOWN_IDENTITIES: ${{ secrets.KNOWN_IDENTITIES }}
           FROM_FORK: ${{ forgejo.event.pull_request.head.repo.fork }}
         run: sh scripts/run-known-identities-scan.sh pull-request
+
+  # Not a `required` prerequisite. Tests and Clippy run on the PR head merged
+  # with its base branch's current tip, without committing or pushing the
+  # merge. Main's review-receipt.yml turns Forgejo's own record of this job's
+  # task into the `Dione integration / Candidate merge` status on the PR head
+  # (#1038); a status a step posts would prove nothing.
+  candidate:
+    name: Candidate merge
+    if: ${{ forgejo.event_name == 'pull_request' }}
+    runs-on: docker
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # Every branch, so that origin/<base> exists to merge.
+          fetch-depth: 0
+      - name: Merge the base branch into the PR head
+        id: merge
+        env:
+          BASE_REF: ${{ forgejo.event.pull_request.base.ref }}
+        run: |
+          set -eu
+          case "$BASE_REF" in
+            main|develop) ;;
+            *)
+              echo "::notice::Candidate merge covers only PRs into main or develop; nothing to test"
+              echo "merged=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          echo "Merging origin/$BASE_REF at $(git rev-parse "origin/$BASE_REF") into $(git rev-parse HEAD)"
+          # A conflict fails the job. The merge stays in the worktree.
+          git -c user.name=ci -c user.email=ci@invalid merge --no-edit --no-commit --no-ff "origin/$BASE_REF"
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+      - uses: https://github.com/dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)
+        if: ${{ steps.merge.outputs.merged == 'true' }}
+        with:
+          toolchain: "1.98.0"
+          components: clippy
+      - name: Clippy on the candidate merge
+        if: ${{ steps.merge.outputs.merged == 'true' }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Install cargo-nextest
+        if: ${{ steps.merge.outputs.merged == 'true' }}
+        run: |
+          curl --fail --silent --show-error --location \
+            --connect-timeout 5 --max-time 120 --retry 3 --retry-all-errors \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.136/cargo-nextest-0.9.136-x86_64-unknown-linux-gnu.tar.gz" \
+            -o /tmp/cargo-nextest.tar.gz
+          echo "a098eed56f2dd88c7fdca1e554a6b99fa1ffbd2a7a1c41b865700112981f6f52  /tmp/cargo-nextest.tar.gz" | sha256sum -c -
+          tar xzf /tmp/cargo-nextest.tar.gz -C /usr/local/bin
+      - name: Run the full suite on the candidate merge
+        if: ${{ steps.merge.outputs.merged == 'true' }}
+        run: cargo nextest run --workspace --locked --no-fail-fast --features oneshot-test-seam
+
+  # Carries no authority, like review-nudge.yml: it only asks main's
+  # review-receipt.yml to re-check this PR's number, and the check re-reads
+  # everything from the API. It is its own job so that the check reads the
+  # candidate job's finished task, and so that it runs on the in-cluster
+  # runner, which can reach the API.
+  candidate-nudge:
+    name: Re-check candidate merge
+    needs: [candidate]
+    if: ${{ always() && forgejo.event_name == 'pull_request' && (forgejo.event.pull_request.base.ref == 'main' || forgejo.event.pull_request.base.ref == 'develop') }}
+    runs-on: [docker, docs-release]
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch main's review receipt for this PR
+        env:
+          FORGEJO_API_URL: ${{ forgejo.api_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+          PR_NUMBER: ${{ forgejo.event.pull_request.number }}
+        run: |
+          set -eu
+          case "$PR_NUMBER" in
+            ''|0*|*[!0-9]*|???????????*)
+              echo "PR number is not one to ten digits; not dispatching" >&2
+              exit 1
+              ;;
+          esac
+          # The token goes through curl's config on stdin, not its arguments.
+          # Without --fail, curl exits 0 on an HTTP error response: its exit
+          # code reports transport failures and the HTTP code reports refusals.
+          curl_status=0
+          code="$(printf 'header = "Authorization: token %s"\n' "$FORGEJO_TOKEN" |
+            curl --config - --silent --show-error --proto '=https' \
+              --connect-timeout 10 --max-time 30 \
+              --header 'Content-Type: application/json' \
+              --data "{\"ref\":\"main\",\"inputs\":{\"pr\":\"$PR_NUMBER\"}}" \
+              --output /dev/null --write-out '%{http_code}' \
+              "$FORGEJO_API_URL/repos/$FORGEJO_REPOSITORY/actions/workflows/review-receipt.yml/dispatches")" ||
+            curl_status=$?
+          if [ "$curl_status" -eq 0 ]; then
+            case "$code" in
+              201|204)
+                echo "Asked main's review-receipt.yml to re-check PR #$PR_NUMBER"
+                exit 0
+                ;;
+            esac
+            reason="HTTP $code"
+          else
+            reason="curl exit $curl_status"
+          fi
+          # A refused or failed dispatch, such as from a fork PR's read-only
+          # token, must not leave a failed nudge check on the PR. The nudge
+          # carries no authority, and the candidate-merge status stays pending
+          # until the next comment, review or push.
+          echo "::warning::Could not dispatch main's review-receipt.yml for PR #$PR_NUMBER ($reason), so the candidate merge was not re-checked. Post a PR comment to refresh the Dione integration / Candidate merge status."
 
   required:
     name: Required checks

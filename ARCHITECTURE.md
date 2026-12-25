@@ -69,6 +69,26 @@ the [resident inbox design](docs/design/resident-inbox.md). Slack reply handles
 are sealed with a state-directory key and carry their destination; see
 [Slack](docs/slack.md).
 
+A plugin is code compiled into Dione: its tools and one background task, built
+over the seat's inbox. [plugins.rs](src/plugins.rs) lists them, and
+[startup.rs](src/startup.rs) loads those their settings turn on. Periapsis is the
+only one. `[plugins] off` turns a plugin off whatever its settings, and the
+config parser then skips the plugin's section. The default-on `periapsis` cargo
+feature builds it in.
+
+[contain.rs](src/plugins/contain.rs) keeps a plugin's crash or hang from the rest
+of Dione. Each plugin has one thread with its own runtime. It loads there, and its
+task and tool calls run there. Its inbox writes run on the main runtime, so a
+stuck plugin cannot hold the inbox's lock. A load that panics or takes more than
+10 s is logged, and Dione starts without that plugin. Refused settings still stop
+startup, and so does a start with no platform left. A tool call has 20 s, after
+which the caller is told the outcome is unknown. A reply handle that does not
+start with the plugin's id is refused before the plugin runs.
+
+Containment has limits. A plugin's tool listing runs on the main runtime without
+a time limit. A plugin task that loops forever still counts as a live platform.
+A stack overflow, an abort or running out of memory ends the whole process.
+
 Optional [Periapsis voice](src/periapsis/runtime.rs) serves one voice body's
 bridge over WebSocket. Each connection's task drives a pure
 [session machine](src/periapsis/session.rs) that owns the open turn in memory:
@@ -82,6 +102,8 @@ with a durable inbox and private Unix controls. The
 session and acknowledges only an exact receipt synchronized to its file-backed
 transcript. Pending events can replay; native event identities deduplicate them.
 This receipt records durable assistant admission, not inference or reply success.
+The extension has no receipt for a plugin's event, so Dione settles that one once
+it is written.
 The [operator guide](extensions/oh-my-pi/README.md#saved-session-teams-delivery)
 defines conversation admission, file storage, and socket requirements.
 
@@ -250,13 +272,14 @@ not imply that all writes have the same durability guarantee.
 | Access requests | [AccessQueue](src/queue.rs) keeps requests in memory and writes `queue.json` through a temporary file and rename. Persistence errors are logged after memory changes. |
 | Claude Code delivery | [ClaudeInbox](src/harness/claude_inbox.rs) stores Slack and Teams events in `claude-inbox.json` on the shared [durable owner](src/durable/queue.rs) and holds `claude-inbox.lock` for its lifetime. |
 | OMP delivery | The [OMP session owner](src/harness/omp_session.rs) stores Slack and Teams events in `omp-inbox.json` (version 2; version 1 still loads) and holds `omp-inbox.lock` for its lifetime. |
+| Discord DM channels | [restored_state](src/state.rs) loads `dm-channels.json`, each DM channel with the person it is with, and new ones are added through a temporary file and rename. After a restart the outbound gate allows such a channel only while the current config would deliver that person's DMs. |
 | Slack | [SlackReplyKey](src/slack/reply_handle.rs) keeps the reply-handle key in `slack-reply.key` (mode 0600, linked into place after a synchronized write). [SlackThreads](src/slack/threads.rs) keeps the threads Dione posted in, `slack-threads.json`, through a temporary file and rename. Slack access requests share `queue.json`. |
 | Codex delivery | [CodexEventQueue](src/codex/queue.rs) adapts the shared [durable owner](src/durable/queue.rs); its [legacy codec](src/codex/queue_codec.rs) preserves pending events, leases, consumers, and bindings in `codex-inbox.json`. The [store](src/durable/store.rs) holds `codex-inbox.lock` for its lifetime to exclude a second owner. |
 | Guild mutes | [MuteStore](src/mute_store.rs) rebuilds state from `guild_mute_receipts.jsonl`. Receipt append precedes snapshot publication. |
 | Attention | [AttentionRuntime](src/attention/runtime.rs) uses `attention/records.json` through the [attention store](src/attention/store.rs), plus `attention-status.json` for health reporting. |
 | Consent outcomes | [JournalHandle](src/no_rly/journal.rs) serializes writes to `no_rly_journal.jsonl`. Pending consent handles are owned by [HoldQueue](src/no_rly/queue.rs). |
 | Attachments | [Discord queries](src/discord/messaging/queries.rs) download Discord attachments into the state directory's `inbox/`. |
-| Transient Discord state | [SharedState](src/state.rs) holds entity caches, DM indexes, sent-message identities, and permission requests. The [ingress ledger](src/ingress_ledger.rs), delivery buffer, and rate limiter are also process-local. |
+| Transient Discord state | [SharedState](src/state.rs) holds entity caches, the DM channels seen since startup, sent-message identities, and permission requests. The [ingress ledger](src/ingress_ledger.rs), delivery buffer, and rate limiter are also process-local. |
 | Archive data | The separate [GAIE archive](src/gaie/archive.rs) owns corpus NDJSON, checkpoints, attachment data, origin evidence, and archive locks. See the [archive guide](docs/gaie-archive.md). |
 
 The [config watcher](src/config_watcher.rs) reloads changed files through
@@ -264,7 +287,7 @@ ConfigRuntime. Loading a snapshot does not re-read TOML on every message.
 Snapshots, generation notifications, and writer authority are process-global;
 separate ConfigRuntime values do not create independent configuration instances.
 At this implementation, startup captures pronoun and nameplate service
-settings, the access-request pruning expiry, and Codex preamble settings.
+settings and the access-request pruning expiry.
 Publishing a new snapshot does not reconstruct those captured values.
 [startup.rs](src/startup.rs) is the authority for those construction-time choices.
 
@@ -296,17 +319,20 @@ session owns the Claude inbox pump, the Codex delivery worker, or the OMP
 session actor. Config watching, coordination forwarding, and access-request
 pruning also run as background tasks. Trace events go straight onto the bounded
 notification event bus ([tracing_channel.rs](src/tracing_channel.rs)) and are
-dropped when it is full. A platform ingress that fails (a Teams or Periapsis
-listener, Slack Socket Mode, or the Discord client) logs its error and leaves
-the other platforms running. A resident control server failure stops the process.
+dropped when it is full. A platform ingress that fails or panics (a Teams or
+Periapsis listener, Slack Socket Mode, or the Discord client) leaves the other
+platforms running, and stops the process when it was the last one. A resident
+control server failure stops the process.
 
 SIGINT, SIGTERM, or internal cancellation starts shutdown. Startup cancels the
 shared token, aborts Discord and mute expiry, joins Teams ingress, Slack
-Socket Mode, resident control, and MCP, then drains accepted Teams and Slack
-replies. The harness session then cancels and joins delivery, including the
-Claude inbox pump, before releasing its retained connection.
-These outer joins have no deadline. MCP separately gives its notification and consent sweep tasks
-one shared 500 millisecond window. The notification task attempts a final buffer flush;
+Socket Mode, plugin tasks, resident control, and MCP, then drains accepted Teams
+and Slack replies. The harness session then cancels and joins delivery, including
+the Claude inbox pump, before releasing its retained connection.
+These outer joins have no deadline, except that a plugin task still running 20 s
+after the drain starts is aborted. MCP separately gives its notification and
+consent sweep tasks one shared 500 millisecond window. The notification task
+attempts a final buffer flush;
 the consent sweeper resolves pending holds as expired.
 
 OMP stdin EOF shuts down the child even when a resident control socket exists.

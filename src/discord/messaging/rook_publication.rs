@@ -40,6 +40,43 @@ fn fits_one_message(text: &str) -> bool {
     !text.is_empty() && text.encode_utf16().count() <= 2000
 }
 
+/// What a claim's outcome means for the send. `Ok(true)` leaves a claim to report
+/// once the send ends; `Err` refuses the send.
+async fn settle_claim(
+    coordinator: &Coordinator,
+    reference: &str,
+    outcome: ClaimOutcome,
+) -> Result<bool, PublicationRejection> {
+    match outcome {
+        ClaimOutcome::Unavailable {
+            progress: ClaimProgress::WriteUncertain,
+            ..
+        } => {
+            // The server may hold the claim for its whole lease. The refusal stays
+            // uncertain either way, and `release` logs its own failure.
+            coordinator.release(reference).await;
+            Err(PublicationRejection::CoordinationUncertain)
+        }
+        ClaimOutcome::Proceed { .. } => Ok(true),
+        ClaimOutcome::Unavailable { progress, .. } if coordinator.config().fail_open => {
+            Ok(progress == ClaimProgress::Written)
+        }
+        ClaimOutcome::Unavailable {
+            progress: ClaimProgress::Written,
+            ..
+        } => Err(if coordinator.release_checked(reference).await.is_ok() {
+            PublicationRejection::Coordination
+        } else {
+            PublicationRejection::CoordinationUncertain
+        }),
+        ClaimOutcome::Wait { .. }
+        | ClaimOutcome::Unavailable {
+            progress: ClaimProgress::NotSent,
+            ..
+        } => Err(PublicationRejection::Coordination),
+    }
+}
+
 /// Failure constructing the private single-attempt HTTP transport.
 #[derive(Debug, Error)]
 pub enum DiscordPublicationInitError {
@@ -119,15 +156,21 @@ impl DiscordPublicationProvider {
             .await
             .map_err(|error| match error.kind {
                 MessagingErrorKind::OutboundDenied(_) => PublicationRejection::AccessDenied,
-                MessagingErrorKind::Observation(_)
+                MessagingErrorKind::OutboundLookup { .. }
+                | MessagingErrorKind::Observation(_)
                 | MessagingErrorKind::Target(_)
                 | MessagingErrorKind::Pipeline(_)
                 | MessagingErrorKind::PipelineTask(_)
                 | MessagingErrorKind::HooksNotRegistered
                 | MessagingErrorKind::HookHalted { .. }
                 | MessagingErrorKind::RedirectUnsupported(_)
+                | MessagingErrorKind::ForumLookup { .. }
+                | MessagingErrorKind::NotForum(_)
+                | MessagingErrorKind::UnknownForumTag { .. }
+                | MessagingErrorKind::TooManyForumTags(_)
                 | MessagingErrorKind::CaptionlessHookOverrides
                 | MessagingErrorKind::RawSentexLocators
+                | MessagingErrorKind::LiteralNewline
                 | MessagingErrorKind::SentexInsideQuoteOrFence
                 | MessagingErrorKind::SentexRequiresSingleMessage
                 | MessagingErrorKind::SentexCannotBeHeld
@@ -147,10 +190,11 @@ impl DiscordPublicationProvider {
                 | MessagingErrorKind::NoAttachments
                 | MessagingErrorKind::RelativeFilePath
                 | MessagingErrorKind::FileNotPermitted
-                | MessagingErrorKind::ZeroEmojiId(_) => PublicationRejection::AccessUnavailable,
+                | MessagingErrorKind::ZeroEmojiId(_)
+                | MessagingErrorKind::InvalidEmoji(_) => PublicationRejection::AccessUnavailable,
             })?;
         if let Some(reply) = reply {
-            let own = ctx.state.read().await.is_own_send(reply.get());
+            let own = ctx.state.read().await.own_authorship(reply);
             let mut policy = ctx.config.as_ref().clone();
             // Canary messages would escape this operation's one-message ledger.
             policy.phantom_canary_channel = None;
@@ -172,6 +216,8 @@ impl DiscordPublicationProvider {
                 | TargetError::CanonicalRequiresIngress
                 | TargetError::CanonicalMismatch
                 | TargetError::NotFound { .. }
+                | TargetError::Queued { .. }
+                | TargetError::Deleted { .. }
                 | TargetError::ChannelMismatch { .. } => PublicationRejection::InvalidTarget,
             })?;
         }
@@ -291,33 +337,10 @@ impl DiscordPublicationProvider {
             let outcome = coordinator
                 .claim_without_waiter(&channel.get().to_string(), reference)
                 .await;
-            match outcome {
-                ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::WriteUncertain,
-                    ..
-                } => return not_sent(PublicationRejection::CoordinationUncertain),
-                ClaimOutcome::Proceed { .. } => claimed = true,
-                ClaimOutcome::Unavailable { progress, .. } if coordinator.config().fail_open => {
-                    claimed = progress == ClaimProgress::Written
-                }
-                ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::Written,
-                    ..
-                } => {
-                    return not_sent(if coordinator.release_checked(reference).await.is_ok() {
-                        PublicationRejection::Coordination
-                    } else {
-                        PublicationRejection::CoordinationUncertain
-                    });
-                }
-                ClaimOutcome::Wait { .. }
-                | ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::NotSent,
-                    ..
-                } => {
-                    return not_sent(PublicationRejection::Coordination);
-                }
-            }
+            claimed = match settle_claim(coordinator, reference, outcome).await {
+                Ok(claimed) => claimed,
+                Err(reason) => return not_sent(reason),
+            };
         }
         let current = (self.context)();
         let mut final_check = if current.config.generation() != payload.generation {
@@ -901,6 +924,8 @@ mod tests {
                 );
                 fixture.provider.context =
                     Arc::new(move || original().with_pre_send_pipeline(pipeline.clone()));
+                // The redirect target is known not to be a thread.
+                fixture.state.write().await.record_thread_parent(11, None);
                 assert!(
                     fixture
                         .provider
@@ -1114,6 +1139,35 @@ mod tests {
                 assert_eq!(coordinator.count("release"), 1);
                 assert_eq!(coordinator.count("done"), 0);
                 assert!(fixture.requests.lock().unwrap().is_empty());
+            }
+        }
+
+        /// The write may have reached the server, which would hold the claim for
+        /// its whole lease. A real socket won't time out on a line this short, so
+        /// the outcome is built here.
+        #[tokio::test]
+        async fn uncertain_claim_write_is_released_and_stays_uncertain() {
+            for (cleanup_ok, fail_open) in [(true, false), (false, false), (true, true)] {
+                let server = CoordinatorFixture::new(ClaimReply::Proceed, cleanup_ok).await;
+                let coordinator = Coordinator::shared(
+                    CoordinationConfig {
+                        addr: server.address.clone(),
+                        lease_ms: 10_000,
+                        connect_timeout_ms: 1000,
+                        fail_open,
+                    },
+                    Some("50".to_owned()),
+                );
+                let outcome = ClaimOutcome::Unavailable {
+                    reason: "claim write timed out".to_owned(),
+                    progress: ClaimProgress::WriteUncertain,
+                };
+                assert_eq!(
+                    settle_claim(&coordinator, "30", outcome).await,
+                    Err(PublicationRejection::CoordinationUncertain)
+                );
+                assert_eq!(server.count("release"), 1);
+                assert_eq!(server.count("done"), 0);
             }
         }
 

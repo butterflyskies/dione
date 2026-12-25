@@ -181,7 +181,16 @@ pub(crate) fn result(result: Result<SearchPage, SearchError>) -> Value {
                     message
                 })
                 .collect();
-            json!({"messages":messages,"count":page.messages().len(),"offset":page.offset().get(),"has_more":page.has_more()})
+            let mut projected = json!({"messages":messages,"count":page.messages().len(),"offset":page.offset().get(),"has_more":page.has_more()});
+            if !page.not_searched().is_empty() {
+                projected["not_searched"] = json!(
+                    page.not_searched()
+                        .iter()
+                        .map(|channel| channel.get().to_string())
+                        .collect::<Vec<_>>()
+                );
+            }
+            projected
         }
         Err(error) => {
             let kind = error.kind();

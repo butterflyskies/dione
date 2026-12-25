@@ -1,0 +1,28 @@
+{
+  "about": "The seat's inbox is unavailable, so the construct is away. The endpoint closes the connection, and the person can try again after the bridge reconnects.",
+  "waits_for": "Dione does not close the connection here yet. See lacuna/cardputer-periapsis#31.",
+  "spoken": [
+    "Hello."
+  ],
+  "steps": [
+    {"by": "link", "does": "opens"},
+    {"by": "inbox", "does": "fails"},
+    {"by": "person", "says": "hi"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 1, "text": "hi", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "conversation": "c1", "turn": 1, "state": "away"}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 1}},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c1", "turn": 1, "spoken": ""}},
+    {"by": "endpoint", "does": "closes"},
+    {"by": "inbox", "does": "works"},
+    {"by": "link", "does": "opens"},
+    {"by": "person", "says": "hi again"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c2", "turn": 1, "text": "hi again", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "conversation": "c2", "turn": 1, "state": "thinking"}},
+    {"by": "seat", "answers": {"conversation": "c2", "turn": 1}, "text": "Hello.", "result": "accepted"},
+    {"by": "endpoint", "sends": {"type": "say", "conversation": "c2", "turn": 1, "text": "Hello."}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c2", "turn": 1}},
+    {"by": "endpoint", "sends": {"type": "state", "conversation": "c2", "turn": 1, "state": "idle"}},
+    {"by": "body", "plays": "Hello."},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c2", "turn": 1, "spoken": "Hello."}}
+  ]
+}

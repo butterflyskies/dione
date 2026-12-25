@@ -14,7 +14,7 @@ use crate::{
     config::load_config,
     core::ModuleInstanceId,
     mcp::tool_registry::{
-        McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolName, ToolSet,
+        McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolName, ToolSet, required_str,
         resident_registrations,
     },
 };
@@ -31,6 +31,7 @@ enum QueryTool {
     Pins,
     Download,
     Message,
+    Reactions,
     Search,
 }
 impl ToolSet for QueryTool {
@@ -40,6 +41,7 @@ impl ToolSet for QueryTool {
         Self::Pins,
         Self::Download,
         Self::Message,
+        Self::Reactions,
         Self::Search,
     ];
     fn name(self) -> ToolName {
@@ -49,6 +51,7 @@ impl ToolSet for QueryTool {
             Self::Pins => const { ToolName::fixed("fetch_pins") },
             Self::Download => const { ToolName::fixed("download_attachment") },
             Self::Message => const { ToolName::fixed("get_message") },
+            Self::Reactions => const { ToolName::fixed("get_reactions") },
             Self::Search => const { ToolName::fixed("search_messages") },
         }
     }
@@ -65,8 +68,11 @@ impl ToolSet for QueryTool {
             }
             Self::Download => "Download all attachments from a message to the inbox",
             Self::Message => "Retrieve a single message",
+            Self::Reactions => {
+                "List the IDs of everyone who reacted to a message with one emoji, super reactions included. The list is complete, or the call returns an error. A reaction that was taken back is not listed. People on `ignore_from` are listed too: check the IDs before you take a reaction as approval."
+            }
             Self::Search => {
-                "Search messages in a guild. At least one filter required. Results filtered to configured channels."
+                "Search messages in a guild. At least one filter required. Covers only configured channels and their threads; others named in channel_id are left out. Refused if no channel is left, or if the search covers more than 500 channels and threads: name fewer. A thread Dione hasn't seen since it started may be missed unless you name it. The answer may be incomplete if it has `not_searched`: configured channels that Discord couldn't look up just now. Search again later for those."
             }
         }
     }
@@ -114,6 +120,15 @@ impl ToolSet for QueryTool {
                     "response_version": { "type": "integer", "enum": [1, 2], "default": 1, "description": "Version 2 includes source-qualified context, native metadata, and explicit availability." },
                     "channel_id": { "type": "string" },
                     "message_id": { "type": "string" }
+                }
+            }),
+            Self::Reactions => json!({
+                "type": "object",
+                "required": ["channel_id", "message_id", "emoji"],
+                "properties": {
+                    "channel_id": { "type": "string" },
+                    "message_id": { "type": "string" },
+                    "emoji": { "type": "string", "description": "The emoji exactly as `reactions` shows it on the message: some, such as ▶️ and ❤️, have two spellings that look alike. A custom one is <:name:id>." }
                 }
             }),
             Self::Search => json!({
@@ -255,6 +270,11 @@ enum QueryRequest {
         channel: ChannelId,
         message: MessageId,
     },
+    Reactions {
+        channel: ChannelId,
+        message: MessageId,
+        emoji: String,
+    },
     Search(SearchRequest),
     SearchRejected(SearchPreparationError),
 }
@@ -283,6 +303,13 @@ impl QueryTool {
                 channel: parse_id(args, "channel_id")?.channel(),
                 message: parse_id(args, "message_id")?.message(),
             },
+            Self::Reactions => QueryRequest::Reactions {
+                channel: parse_id(args, "channel_id")?.channel(),
+                message: parse_id(args, "message_id")?.message(),
+                emoji: required_str(args, "emoji")
+                    .map_err(ArgumentError::from)?
+                    .to_owned(),
+            },
             Self::Search => {
                 match search_wire::parse_request(parse_id(args, "guild_id")?.guild(), args) {
                     Ok(request) => QueryRequest::Search(request),
@@ -307,7 +334,7 @@ struct QueryHandler {
     services: Arc<ReplyServices>,
     search: Arc<search::SearchTransport>,
 }
-/// Registers the six Discord query tools and their resident access policy.
+/// Registers the seven Discord query tools and their resident access policy.
 pub(crate) fn registrations(
     services: Arc<ReplyServices>,
     source: ModuleInstanceId,
@@ -381,6 +408,14 @@ impl McpTool for QueryHandler {
                         }
                     }
                 }
+                QueryRequest::Reactions {
+                    channel,
+                    message,
+                    emoji,
+                } => query_wire::reactions(
+                    &emoji,
+                    queries::get_reactions(&ctx, channel, message, &emoji).await,
+                ),
                 QueryRequest::Search(request) => {
                     search_wire::result(self.search.search_messages(&ctx, request).await)
                 }

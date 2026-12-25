@@ -71,14 +71,14 @@ pub(crate) fn builtin_definitions(
 ) -> Vec<ToolDefinition> {
     vec![
             ToolDefinition::new(const { ToolName::fixed("attention") }, "Recipient-local attention controls: status/configure, authorized source review/retrieval and feedback, offline replay/fitting, held-out evaluation and explicit digest promotion/rollback. Configure replaces settings from status. No command is accepted from Discord message text; this authenticated seat supplies recipient identity.", crate::attention::control::schema()),
-            ToolDefinition::new(const { ToolName::fixed("no_rly") }, "Release a message held by the contradictionary: sends the byte-identical held text with its original addressing. Handles are single-use — they die on release, rephrase, or expiry (default 3 minutes) and cannot be replayed; only a failed send leaves the handle live for a retry. Ordering: the message lands when released, not at its original position in the conversation.", json!({
+            ToolDefinition::new(const { ToolName::fixed("no_rly") }, "Release a message held by the contradictionary: sends the byte-identical held text with its original addressing. Handles are single-use — they die on release, rephrase, or expiry (default 3 minutes) and cannot be replayed; only a failed send leaves the handle live for a retry, and not when part of a long message has posted and the next part may have posted too. Ordering: the message lands when released, not at its original position in the conversation.", json!({
                 "type": "object",
                 "required": ["handle"],
                 "properties": {
                     "handle": { "type": "string", "description": "The hold handle returned by the bounced send (e.g. nr-3f92-7)" }
                 }
             })),
-            ToolDefinition::new(const { ToolName::fixed("rephrase") }, "Replace a held message with new text. The replacement is re-checked by the contradictionary: a clean verdict sends it (original addressing preserved) and journals the (original, reason, replacement) triple; a re-bounce kills the old handle and returns a NEW handle chained to it. An auto-tier match in the replacement is rewritten before the check, and the result lists each rewrite under auto_rewrites (`auto: <match> → <replace>`); if the send fails, the handle holds the replacement as written. Like no_rly, the sent text lands when released, not at its original conversation position.", json!({
+            ToolDefinition::new(const { ToolName::fixed("rephrase") }, "Replace a held message with new text. The replacement is re-checked by the contradictionary: a clean verdict sends it (original addressing preserved) and journals the (original, reason, replacement) triple; a re-bounce kills the old handle and returns a NEW handle chained to it. An auto-tier match in the replacement is rewritten before the check, and the result lists each rewrite under auto_rewrites (`auto: <match> → <replace>`). A failed send keeps the replacement as written, or only the unsent remainder after a partial send. If any attempt posted a part and another part may have posted, the handle is retired. Like no_rly, the sent text lands when released, not at its original conversation position.", json!({
                 "type": "object",
                 "required": ["handle", "content"],
                 "properties": {
@@ -206,14 +206,14 @@ pub(crate) fn builtin_definitions(
                 "type": "object",
                 "required": ["filter"],
                 "properties": {
-                    "filter": { "type": "string", "description": "tracing EnvFilter string, e.g. \"dione=debug\", \"dione::discord::events=trace\", or \"off\" to disable" }
+                    "filter": { "type": "string", "description": "Which of Dione's own log lines to show, as a tracing filter: a level, or modules with a level, e.g. \"dione=debug\", \"dione::discord::events=trace\", or \"off\" to disable" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("set_stderr_level") }, "Set the stderr logging trace filter", json!({
                 "type": "object",
                 "required": ["filter"],
                 "properties": {
-                    "filter": { "type": "string", "description": "tracing EnvFilter string, e.g. \"dione=debug\", \"dione::discord::events=trace\"" }
+                    "filter": { "type": "string", "description": "Which of Dione's own log lines to show, as a tracing filter: a level, or modules with a level, e.g. \"dione=debug\", \"dione::discord::events=trace\"" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("list_config_channels") }, "List all channels in dione's config with their settings. Active guild mutes are listed in a separate guild_mutes array because channel-to-guild mapping requires Discord event context and is not available at config-list time.", json!({
@@ -224,13 +224,18 @@ pub(crate) fn builtin_definitions(
                 "type": "object",
                 "properties": {}
             })),
+            ToolDefinition::new(const { ToolName::fixed("get_gate_policy") }, "Get each configured Discord channel's policy as the gate in this running process enforces it, and the config generation. list_config_channels shows the entries in the config instead. config_entries above 1: only the last entry is enforced. identity_filter true with an empty allow_from and allow_pk_count 0: nobody is admitted", json!({
+                "type": "object",
+                "properties": {}
+            })),
             ToolDefinition::new(const { ToolName::fixed("add_channel") }, "Admin only. Add a channel to dione's config. Only execute when requested by a user in the admins list.", json!({
                 "type": "object",
                 "required": ["id"],
                 "properties": {
                     "id": { "type": "string", "description": "Discord channel ID" },
                     "require_mention": { "type": "boolean", "description": "Whether the bot must be mentioned to respond (default: true)" },
-                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" }
+                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" },
+                    "mention_exempt": { "type": "array", "items": { "type": "string" }, "description": "User IDs whose messages arrive without a mention when require_mention is on. allow_from still applies to them" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("remove_channel") }, "Admin only. Remove a channel from dione's config. Only execute when requested by a user in the admins list.", json!({
@@ -246,7 +251,8 @@ pub(crate) fn builtin_definitions(
                 "properties": {
                     "id": { "type": "string", "description": "Discord channel ID" },
                     "require_mention": { "type": "boolean", "description": "Whether the bot must be mentioned to respond" },
-                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" }
+                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" },
+                    "mention_exempt": { "type": "array", "items": { "type": "string" }, "description": "User IDs whose messages arrive without a mention when require_mention is on. allow_from still applies to them" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("update_dm_policy") }, "Admin only. Update the DM policy in dione's config. Only execute when requested by a user in the admins list.", json!({
@@ -254,6 +260,14 @@ pub(crate) fn builtin_definitions(
                 "required": ["policy"],
                 "properties": {
                     "policy": { "type": "string", "enum": ["queue", "drop", "disabled"], "description": "DM handling policy" }
+                }
+            })),
+            ToolDefinition::new(const { ToolName::fixed("update_delivery") }, "Admin only. Change how Dione splits and threads its own messages, for every Discord channel. Slack has its own settings. Name only what should change. The answer shows the old and the new values. Only execute when requested by a user in the admins list.", json!({
+                "type": "object",
+                "properties": {
+                    "reply_to_mode": { "type": "string", "enum": ["first", "all", "off"], "description": "Which chunks of a long reply are threaded to the message answered" },
+                    "text_chunk_limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Longest message before a reply is split" },
+                    "chunk_mode": { "type": "string", "enum": ["paragraph", "length"], "description": "Split at paragraph breaks, or hard at the limit" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("add_allow_from") }, "Admin only. Add a user ID to the global allow_from list. Only execute when requested by a user in the admins list.", json!({

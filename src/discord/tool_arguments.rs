@@ -20,6 +20,11 @@ pub(crate) struct ArgumentError {
 pub(crate) enum ArgumentErrorKind {
     #[error("missing {0}")]
     Missing(&'static str),
+    #[error("unknown argument `{}`; expected only `{}`", .unknown.join("`, `"), .expected.join("`, `"))]
+    Unknown {
+        unknown: Vec<String>,
+        expected: &'static [&'static str],
+    },
     #[error("invalid {field}: not a valid u64")]
     InvalidId {
         field: &'static str,
@@ -34,6 +39,14 @@ pub(crate) enum ArgumentErrorKind {
     ZeroId(&'static str),
     #[error("{0} must be a boolean")]
     Boolean(&'static str),
+    #[error("content must be a string")]
+    ContentType,
+    #[error("applied_tags must be an array of tag names or tag IDs, as strings")]
+    ForumTags,
+    #[error("applied_tags needs content: only a forum post has tags")]
+    ForumTagsWithoutContent,
+    #[error("content opens a forum post, so it can't be combined with message_id")]
+    ForumPostFromMessage,
     #[error("no_rly_hooks must be an array of hook-name strings")]
     HookArray,
     #[error("no_rly_hooks must contain only strings")]
@@ -81,6 +94,25 @@ pub(crate) fn parse_enabled_sentex_handles(
         return Err(ArgumentErrorKind::EvidenceDisabled.into());
     }
     Ok(SentexHandles::empty())
+}
+
+/// Refuses a call that carries an argument outside `expected`, naming each one.
+pub(crate) fn refuse_unknown_arguments(
+    args: &Value,
+    expected: &'static [&'static str],
+) -> Result<(), ArgumentError> {
+    let unknown: Vec<String> = args
+        .as_object()
+        .into_iter()
+        .flat_map(|args| args.keys())
+        .filter(|key| !expected.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(ArgumentErrorKind::Unknown { unknown, expected }.into())
+    }
 }
 
 /// A required ID: absent is `Missing`, and a value of another type is `IdType`.

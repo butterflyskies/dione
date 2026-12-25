@@ -14,8 +14,11 @@ use futures_util::future::join_all;
 use rmcp::{
     ServiceExt,
     model::{CallToolRequestParams, ClientConfig},
-    service::{RoleClient, RunningService},
-    transport::StreamableHttpClientTransport,
+    service::{ClientInitializeError, RoleClient, RunningService},
+    transport::{
+        StreamableHttpClientTransport,
+        streamable_http_client::{StreamableHttpClient, StreamableHttpError},
+    },
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -72,6 +75,9 @@ pub enum BellProviderError {
     MalformedResponse,
 }
 
+/// Limit on one provider handshake, counted from when it starts.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Provider seam: memory-mcp in production, mocks in behavior tests.
 pub trait BellProvider: Send + Sync {
     /// Opens or reuses the provider session.
@@ -82,6 +88,59 @@ pub trait BellProvider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Value, BellProviderError>> + Send + '_>>;
 }
 
+/// Gives [`handshake_failure`] the error type of the transport's HTTP client,
+/// which belongs to rmcp's own version of reqwest.
+fn failure_text<C: StreamableHttpClient>(
+    _: &StreamableHttpClientTransport<C>,
+) -> fn(&ClientInitializeError) -> String {
+    handshake_failure::<C::Error>
+}
+
+/// Says why a handshake failed, without the address and without any text from
+/// the server, which can repeat the address (#1135).
+fn handshake_failure<E>(error: &ClientInitializeError) -> String
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let error = match error {
+        ClientInitializeError::TransportError { error, .. } => &error.error,
+        ClientInitializeError::JsonRpcError(error) => {
+            return format!("JSON-RPC error {}", error.code.0);
+        }
+        ClientInitializeError::ConnectionClosed(_) => return "connection closed".to_owned(),
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
+            return handshake_failure::<E>(fallback);
+        }
+        _ => return "unexpected answer to the handshake".to_owned(),
+    };
+    match error.downcast_ref::<StreamableHttpError<E>>() {
+        Some(StreamableHttpError::Client(error)) => request_failure(error),
+        Some(StreamableHttpError::HttpStatus(error)) => format!("HTTP {}", error.status),
+        // rmcp writes this as "HTTP 404 Not Found: " and the server's answer.
+        Some(StreamableHttpError::UnexpectedServerResponse(text)) => text
+            .strip_prefix("HTTP ")
+            .and_then(|rest| rest.get(..3))
+            .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or_else(
+                || "unexpected answer".to_owned(),
+                |status| format!("HTTP {status}"),
+            ),
+        Some(StreamableHttpError::AuthRequired(_)) => "authorization required".to_owned(),
+        Some(StreamableHttpError::InsufficientScope(_)) => "insufficient scope".to_owned(),
+        _ => "transport error".to_owned(),
+    }
+}
+
+/// The innermost cause, such as "Connection refused". The HTTP client's own
+/// text names the address, so that is never used.
+fn request_failure(error: &dyn std::error::Error) -> String {
+    let mut cause = error.source();
+    while let Some(inner) = cause.and_then(|error| error.source()) {
+        cause = Some(inner);
+    }
+    cause.map_or_else(|| "request failed".to_owned(), ToString::to_string)
+}
+
 /// Persistent, lazily initialized memory-mcp client.
 ///
 /// rmcp owns the stateful Streamable HTTP session, including SSE and session
@@ -89,32 +148,58 @@ pub trait BellProvider: Send + Sync {
 /// initialization is never repeated per successful message.
 struct MemoryMcpProvider {
     endpoint: String,
-    client: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+    /// Names the provider in logs. The endpoint's query can hold a key.
+    alias: String,
+    client: Arc<Mutex<Option<RunningService<RoleClient, ClientConfig>>>>,
 }
 
 impl MemoryMcpProvider {
-    fn new(endpoint: String) -> Self {
+    fn new(endpoint: String, alias: String) -> Self {
         Self {
             endpoint,
-            client: Mutex::new(None),
+            alias,
+            client: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Ensure the client is connected. Called outside the per-message deadline
-    /// so cold starts don't eat into recall time.
+    /// Ensures the client is connected.
+    ///
+    /// The handshake runs in its own task, so it continues for up to
+    /// `CONNECT_TIMEOUT` when the caller stops waiting at its message deadline.
+    /// Otherwise a provider slower than that deadline would never connect. The
+    /// task holds the client lock, so only one handshake runs at a time.
     async fn ensure_connected(&self) -> Result<(), BellProviderError> {
-        let mut client = self.client.lock().await;
-        if client.as_ref().is_none_or(RunningService::is_closed) {
-            let transport = StreamableHttpClientTransport::from_uri(self.endpoint.clone());
-            match ClientConfig::default().serve(transport).await {
-                Ok(connected) => *client = Some(connected),
-                Err(e) => {
-                    tracing::warn!(endpoint = %self.endpoint, error = ?e, "bell provider cold-start failed");
-                    return Err(BellProviderError::Transport);
+        let mut client = Arc::clone(&self.client).lock_owned().await;
+        if client.as_ref().is_some_and(|session| !session.is_closed()) {
+            return Ok(());
+        }
+        let endpoint = self.endpoint.clone();
+        let alias = self.alias.clone();
+        let handshake = tokio::spawn(async move {
+            let transport = StreamableHttpClientTransport::from_uri(endpoint);
+            let failure_text = failure_text(&transport);
+            let connecting = ClientConfig::default().serve(transport);
+            match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+                Ok(Ok(connected)) => {
+                    *client = Some(connected);
+                    Ok(())
+                }
+                Ok(Err(e)) => {
+                    let error = failure_text(&e);
+                    tracing::warn!(provider = %alias, %error, "bell provider cold-start failed");
+                    Err(BellProviderError::Transport)
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        provider = %alias,
+                        "bell provider connection timed out after {}s",
+                        CONNECT_TIMEOUT.as_secs()
+                    );
+                    Err(BellProviderError::TimedOut)
                 }
             }
-        }
-        Ok(())
+        });
+        handshake.await.map_err(|_| BellProviderError::Transport)?
     }
 
     async fn recall_inner(&self, request: RecallRequest) -> Result<Value, BellProviderError> {
@@ -177,10 +262,23 @@ impl BellProvider for MemoryMcpProvider {
 
 /// Cache key for provider sessions. Two config entries with the same URL but
 /// different scopes get independent sessions so fan-out is genuinely concurrent.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The alias is part of the key so that a renamed provider is logged by its
+/// current name.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderKey {
     endpoint: String,
     scope: String,
+    alias: String,
+}
+
+impl ProviderKey {
+    fn of(provider: &BellProviderConfig) -> Self {
+        Self {
+            endpoint: provider.url.as_str().to_owned(),
+            scope: provider.scope.as_str().to_owned(),
+            alias: provider.alias().to_owned(),
+        }
+    }
 }
 
 struct ProviderSlot {
@@ -192,21 +290,28 @@ struct ProviderSlot {
 ///
 /// Format: `"3s scope-b/person-example@personal d=0.12 id=a rid=r_test;1l shared/foo@cc d=-1.00 id=b rid=r_test2"`
 /// — `{loudness}{timbre} {scope}/{name}@{provider_alias} d={distance} id={memory_id} rid={recall_id}`.
+/// The distance has at most three decimals. Each provider's `rid` is printed on
+/// its first hit only; a later hit without one has the `rid` of that alias.
 pub fn render_bells(bells: &[Bell]) -> String {
+    let mut printed = std::collections::HashSet::new();
     bells
         .iter()
         .map(|bell| {
-            format!(
-                "{}{} {}/{}@{} d={} id={} rid={}",
+            let mut hit = format!(
+                "{}{} {}/{}@{} d={} id={}",
                 bell.loudness,
                 bell.timbre.code(),
                 bell.scope,
                 bell.memory_name,
                 bell.provider_alias,
-                bell.distance,
+                (bell.distance * 1000.0).round() / 1000.0,
                 bell.memory_id,
-                bell.recall_id,
-            )
+            );
+            if printed.insert((&bell.provider_alias, &bell.recall_id)) {
+                hit.push_str(" rid=");
+                hit.push_str(&bell.recall_id);
+            }
+            hit
         })
         .collect::<Vec<_>>()
         .join(";")
@@ -237,15 +342,45 @@ impl BellEvaluator {
         event: NotificationEvent,
         config: &BellRingsConfig,
     ) -> (NotificationEvent, Vec<Bell>, Option<BellStatus>) {
-        let NotificationEvent::Message(message) = &event else {
+        let Some(ready) = self.prepare(&event, config).await else {
             return (event, Vec::new(), None);
         };
-        if config.providers.is_empty() || !should_ring(config, message) {
-            return (event, Vec::new(), None);
-        }
-        let providers = self.providers_for(config).await;
-        let (bells, status) = evaluate_multi_provider(message, config, &providers).await;
+        let (bells, status) = ready.ring(config).await;
         (event, bells, Some(status))
+    }
+
+    /// Brings the sessions in line with `config` and picks those for `event`.
+    /// Makes no provider call, so it can run in the order of the events, and a
+    /// ring that starts later changes no session (#249). `None` if no bell rings.
+    pub(crate) async fn prepare(
+        &self,
+        event: &NotificationEvent,
+        config: &BellRingsConfig,
+    ) -> Option<ReadyBells> {
+        self.evict_unwanted(config).await;
+        let NotificationEvent::Message(message) = event else {
+            return None;
+        };
+        if config.providers.is_empty() || !should_ring(config, message) {
+            return None;
+        }
+        Some(ReadyBells {
+            message: message.clone(),
+            providers: self.providers_for(config).await,
+        })
+    }
+
+    /// Drops the sessions of providers the config no longer uses. While bells
+    /// are off it uses none. Runs on every event, before anything decides that
+    /// this one rings no bell (#249).
+    async fn evict_unwanted(&self, config: &BellRingsConfig) {
+        self.providers.lock().await.retain(|slot| {
+            config.enabled
+                && config
+                    .providers
+                    .iter()
+                    .any(|provider| ProviderKey::of(provider) == slot.key)
+        });
     }
 
     async fn providers_for(
@@ -253,32 +388,17 @@ impl BellEvaluator {
         config: &BellRingsConfig,
     ) -> Vec<(BellProviderConfig, Arc<dyn BellProvider>)> {
         let mut slots = self.providers.lock().await;
-
-        // Build the set of keys the current config needs.
-        let wanted: std::collections::HashSet<ProviderKey> = config
-            .providers
-            .iter()
-            .map(|p| ProviderKey {
-                endpoint: p.url.as_str().to_owned(),
-                scope: p.scope.as_str().to_owned(),
-            })
-            .collect();
-
-        // Evict slots whose key is no longer in the config.
-        slots.retain(|s| wanted.contains(&s.key));
-
         let mut result = Vec::with_capacity(config.providers.len());
         for provider_config in &config.providers {
-            let key = ProviderKey {
-                endpoint: provider_config.url.as_str().to_owned(),
-                scope: provider_config.scope.as_str().to_owned(),
-            };
+            let key = ProviderKey::of(provider_config);
             let existing = slots.iter().position(|s| s.key == key);
             let provider = if let Some(idx) = existing {
                 slots[idx].provider.clone()
             } else {
-                let provider: Arc<dyn BellProvider> =
-                    Arc::new(MemoryMcpProvider::new(key.endpoint.clone()));
+                let provider: Arc<dyn BellProvider> = Arc::new(MemoryMcpProvider::new(
+                    key.endpoint.clone(),
+                    key.alias.clone(),
+                ));
                 slots.push(ProviderSlot {
                     key,
                     provider: provider.clone(),
@@ -288,6 +408,18 @@ impl BellEvaluator {
             result.push((provider_config.clone(), provider));
         }
         result
+    }
+}
+
+/// A message whose providers are picked, and not asked yet.
+pub(crate) struct ReadyBells {
+    message: MessageEvent,
+    providers: Vec<(BellProviderConfig, Arc<dyn BellProvider>)>,
+}
+
+impl ReadyBells {
+    pub(crate) async fn ring(&self, config: &BellRingsConfig) -> (Vec<Bell>, BellStatus) {
+        evaluate_multi_provider(&self.message, config, &self.providers).await
     }
 }
 
@@ -303,41 +435,31 @@ fn should_ring(config: &BellRingsConfig, message: &MessageEvent) -> bool {
 
 /// Fans recall out to every provider concurrently and merges the results.
 ///
-/// Each provider connects within `CONNECT_TIMEOUT`, outside the per-message
-/// deadline, and then recalls within `deadline_ms`. A provider that fails or
-/// times out is skipped for this message and reported in the status.
+/// Each provider connects and recalls within one `deadline_ms`. A provider that
+/// fails or times out is skipped for this message and reported in the status.
 async fn evaluate_multi_provider(
     message: &MessageEvent,
     config: &BellRingsConfig,
     providers: &[(BellProviderConfig, Arc<dyn BellProvider>)],
 ) -> (Vec<Bell>, BellStatus) {
-    const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
     let deadline = Duration::from_millis(config.deadline_ms);
     let results = join_all(
         providers
             .iter()
             .map(|(provider_config, provider)| async move {
-                match tokio::time::timeout(CONNECT_TIMEOUT, provider.connect()).await {
-                    Ok(connected) => connected?,
-                    Err(_) => {
-                        tracing::warn!(
-                            endpoint = provider_config.url.as_str(),
-                            "bell provider connection timed out after {}s",
-                            CONNECT_TIMEOUT.as_secs()
-                        );
-                        return Err(BellProviderError::TimedOut);
-                    }
-                }
-                let request = RecallRequest {
-                    query: message.content.clone(),
-                    scope: provider_config.scope.as_str().to_owned(),
-                    limit: config.max_bells,
-                };
-                let response = tokio::time::timeout(deadline, provider.recall(request))
-                    .await
-                    .map_err(|_| BellProviderError::TimedOut)??;
-                parse_bells(response, provider_config, config.max_semantic_distance)
-                    .map_err(|()| BellProviderError::MalformedResponse)
+                tokio::time::timeout(deadline, async {
+                    provider.connect().await?;
+                    let request = RecallRequest {
+                        query: message.content.clone(),
+                        scope: provider_config.scope.as_str().to_owned(),
+                        limit: config.max_bells,
+                    };
+                    let response = provider.recall(request).await?;
+                    parse_bells(response, provider_config, config.max_semantic_distance)
+                        .map_err(|()| BellProviderError::MalformedResponse)
+                })
+                .await
+                .unwrap_or(Err(BellProviderError::TimedOut))
             }),
     )
     .await;
@@ -422,9 +544,10 @@ fn parse_bells(
     let mut bells = Vec::new();
     for (provider_rank, hit) in envelope.results.into_iter().enumerate() {
         // memory-mcp's explicit project scope intentionally includes its
-        // global overlay. Any other returned scope violates the pre-call
-        // authorization boundary and makes the whole response unusable.
-        if hit.scope != provider.scope.as_str() && hit.scope != "global" {
+        // sub-scopes and its global overlay. Any other returned scope violates
+        // the pre-call authorization boundary and makes the whole response
+        // unusable.
+        if !in_scope(&hit.scope, provider.scope.as_str()) && hit.scope != "global" {
             return Err(());
         }
         let (timbre, effective_loudness) = match hit.match_type.as_deref().unwrap_or("semantic") {
@@ -469,6 +592,13 @@ fn parse_bells(
     Ok(bells)
 }
 
+/// Whether `scope` is `requested` or one of its sub-scopes (`requested/...`).
+fn in_scope(scope: &str, requested: &str) -> bool {
+    scope
+        .strip_prefix(requested)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Whether a semantic distance is within the admission bound.
 fn admitted(distance: f64, max_distance: f64) -> bool {
     distance.is_finite() && distance >= 0.0 && distance <= max_distance
@@ -488,7 +618,7 @@ fn loudness(distance: f64, max_distance: f64) -> u8 {
 mod tests {
     use super::*;
     use crate::{
-        config::{BellProviderConfig, BellProviderUrl, BellScope, Config},
+        config::{BellMode, BellProviderConfig, BellProviderUrl, BellScope, Config, LoadedConfig},
         discord::events::MessageTargeting,
         gate::MentionKind,
         harness::test_support::FixtureNotification,
@@ -498,7 +628,9 @@ mod tests {
     use std::sync::{
         Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc as std_mpsc,
     };
+    use tokio::sync::{mpsc, oneshot};
 
     struct MockProvider {
         calls: AtomicUsize,
@@ -545,6 +677,33 @@ mod tests {
         }
     }
 
+    /// A provider whose connect and recall each take a set time.
+    struct SlowProvider {
+        connect: Duration,
+        recall: Duration,
+    }
+
+    impl BellProvider for SlowProvider {
+        fn connect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BellProviderError>> + Send + '_>> {
+            Box::pin(async {
+                tokio::time::sleep(self.connect).await;
+                Ok(())
+            })
+        }
+
+        fn recall(
+            &self,
+            _request: RecallRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, BellProviderError>> + Send + '_>> {
+            Box::pin(async {
+                tokio::time::sleep(self.recall).await;
+                Ok(envelope(vec![hit("a", "found", 0.1, "semantic")]))
+            })
+        }
+    }
+
     fn config() -> BellRingsConfig {
         BellRingsConfig {
             enabled: true,
@@ -573,20 +732,23 @@ mod tests {
             targeting,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }
     }
 
     /// Drives the production fan-out with one mock provider.
-    async fn ring(
-        provider: &Arc<MockProvider>,
+    async fn ring<P: BellProvider + 'static>(
+        provider: &Arc<P>,
         config: &BellRingsConfig,
         targeting: MessageTargeting,
     ) -> (Vec<Bell>, BellStatus) {
@@ -632,6 +794,37 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].scope, "scope-a");
         assert_eq!(requests[0].limit, 3);
+    }
+
+    /// TC-07: embed text neither rings an ambient message nor joins the recall query.
+    #[tokio::test]
+    async fn recall_query_never_includes_embed_text() {
+        let mut event = message(MessageTargeting::DirectMessage);
+        event.embeds = crate::discord::events::RichEmbeds::from_discord(
+            &serde_json::from_value::<Vec<serenity::model::channel::Embed>>(json!([
+                {"type": "rich", "title": "embed-only words"}
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(event.embeds.len(), 1);
+        let mut ambient = event.clone();
+        ambient.targeting = MessageTargeting::Ambient;
+        let (url, calls) = spawn_memory_mcp(envelope(vec![])).await;
+        let (_, bells, status) = BellEvaluator::default()
+            .evaluate(NotificationEvent::Message(ambient), &fixture_config(url))
+            .await;
+        assert!(bells.is_empty());
+        assert_eq!(status, None);
+        assert!(calls.lock().unwrap().is_empty());
+
+        let provider = Arc::new(MockProvider::value(envelope(vec![])));
+        let config = config();
+        let providers: Vec<(BellProviderConfig, Arc<dyn BellProvider>)> =
+            vec![(config.providers[0].clone(), provider.clone())];
+        evaluate_multi_provider(&event, &config, &providers).await;
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].query, "query text");
     }
 
     #[tokio::test]
@@ -719,6 +912,32 @@ mod tests {
             ]
         );
         assert!(bells.iter().all(|bell| bell.recall_id == "r_test"));
+    }
+
+    #[test]
+    fn a_response_may_hold_sub_scopes_but_no_other_scope() {
+        let provider = &config().providers[0];
+        let parse = |scope: &str| {
+            let mut other = hit("b", "other", 0.1, "semantic");
+            other["scope"] = json!(scope);
+            let own = hit("a", "own", 0.1, "semantic");
+            parse_bells(envelope(vec![own, other]), provider, 0.6)
+        };
+        for scope in ["scope-a", "scope-a/persona", "scope-a/x/y", "global"] {
+            let bells = parse(scope).unwrap();
+            assert_eq!(bells.len(), 2, "{scope}");
+            assert_eq!(bells[1].scope, scope);
+        }
+        for scope in [
+            "scope-ab",
+            "scope-a-b/x",
+            "scope",
+            "other/scope-a",
+            "global/x",
+            "",
+        ] {
+            assert!(parse(scope).is_err(), "{scope:?}");
+        }
     }
 
     #[tokio::test]
@@ -954,6 +1173,31 @@ mod tests {
     }
 
     #[test]
+    fn render_bells_prints_each_provider_rid_once_and_rounds_distance() {
+        let hit = |alias: &str, id: &str, distance: f64| Bell {
+            provider_url: "http://localhost/mcp".to_owned(),
+            provider_alias: alias.to_owned(),
+            scope: "s".to_owned(),
+            recall_id: format!("r_{alias}"),
+            memory_id: id.to_owned(),
+            memory_name: "m".to_owned(),
+            timbre: BellTimbre::Semantic,
+            distance,
+            loudness: 1,
+            provider_rank: 0,
+        };
+        let bells = [
+            hit("one", "a", 0.123_456_789),
+            hit("two", "b", 0.5),
+            hit("one", "c", 0.25),
+        ];
+        assert_eq!(
+            render_bells(&bells),
+            "1s s/m@one d=0.123 id=a rid=r_one;1s s/m@two d=0.5 id=b rid=r_two;1s s/m@one d=0.25 id=c"
+        );
+    }
+
+    #[test]
     fn render_bells_preserves_distance_precision() {
         let bells = vec![Bell {
             loudness: 1,
@@ -1007,10 +1251,100 @@ mod tests {
         assert_eq!(cfg.bell_rings.trigger, crate::config::BellTrigger::All);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn hung_connect_ends_at_the_total_deadline() {
+        let provider = Arc::new(SlowProvider {
+            connect: Duration::from_secs(3_600),
+            recall: Duration::ZERO,
+        });
+        let start = tokio::time::Instant::now();
+        let outcome = ring(&provider, &config(), MessageTargeting::DirectMessage).await;
+        let elapsed = start.elapsed();
+        assert_eq!(outcome, (vec![], BellStatus::Timeout));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a 300 ms deadline must bound the connect, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_and_recall_share_one_deadline() {
+        let provider = Arc::new(SlowProvider {
+            connect: Duration::from_millis(200),
+            recall: Duration::from_millis(200),
+        });
+        let outcome = ring(&provider, &config(), MessageTargeting::DirectMessage).await;
+        assert_eq!(outcome, (vec![], BellStatus::Timeout));
+    }
+
+    /// Evaluates one message while `clock` moves time by the 300 ms deadline.
+    async fn ring_until_deadline(
+        evaluator: &BellEvaluator,
+        config: &BellRingsConfig,
+        clock: impl Future<Output = ()>,
+    ) {
+        let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+        let start = tokio::time::Instant::now();
+        let ((_, bells, status), ()) = tokio::join!(evaluator.evaluate(event, config), clock);
+        assert_eq!((bells, status), (vec![], Some(BellStatus::Timeout)));
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_provider_reconnects_under_steady_traffic_after_a_hang() {
+        // A running blocking task stops tokio from auto-advancing the clock
+        // while the sockets are busy, so only `advance` moves time. The limit
+        // makes a regression fail instead of waiting forever.
+        let (_frozen, thaw) = std_mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || thaw.recv_timeout(Duration::from_secs(30)));
+
+        let step = Duration::from_millis(300);
+        let (handshake_tx, mut handshakes) = mpsc::unbounded_channel();
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+        let mut config = fixture_config(url);
+        config.deadline_ms = 300;
+        let evaluator = BellEvaluator::default();
+
+        // The first handshake starts at 0 s and hangs until its 5 s limit.
+        let mut hung = None;
+        ring_until_deadline(&evaluator, &config, async {
+            hung = handshakes.recv().await;
+            tokio::time::advance(step).await;
+        })
+        .await;
+        assert!(hung.is_some());
+        for _ in 0..15 {
+            ring_until_deadline(&evaluator, &config, tokio::time::advance(step)).await;
+        }
+
+        // The message that waits from 4.8 s to 5.1 s starts the second one.
+        let mut slow = None;
+        ring_until_deadline(&evaluator, &config, async {
+            tokio::time::advance(Duration::from_millis(250)).await;
+            slow = handshakes.recv().await;
+            tokio::time::advance(Duration::from_millis(50)).await;
+        })
+        .await;
+
+        // It stays the only one for 3 s of further messages, then succeeds.
+        for _ in 0..10 {
+            ring_until_deadline(&evaluator, &config, tokio::time::advance(step)).await;
+        }
+        assert!(handshakes.try_recv().is_err());
+        slow.unwrap().send(()).unwrap();
+
+        let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+        let (_, bells, status) = evaluator.evaluate(event, &config).await;
+        assert_eq!(status, Some(BellStatus::Ok));
+        assert_eq!(bells.len(), 1);
+        assert_eq!(bells[0].memory_name, "found");
+    }
+
     #[tokio::test]
     async fn multi_provider_hanging_connect_is_bounded() {
         // A provider pointing at a listener that never completes the MCP
-        // handshake must not stall the inbound loop. The 5s CONNECT_TIMEOUT
+        // handshake must not stall the inbound loop. The 300 ms deadline
         // should fire and the provider should be skipped.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1045,7 +1379,7 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(5),
             "hanging connect must be bounded, took {:?}",
             elapsed
         );
@@ -1063,6 +1397,15 @@ mod tests {
     /// Minimal Streamable HTTP MCP endpoint that answers with plain JSON
     /// responses and records every `tools/call` request it receives.
     async fn spawn_memory_mcp(recall_result: Value) -> (String, Arc<StdMutex<Vec<Value>>>) {
+        spawn_gated_memory_mcp(recall_result, None).await
+    }
+
+    /// Like `spawn_memory_mcp`, but with `handshakes` each `initialize` sends
+    /// a sender there and is answered only after that sender is used.
+    async fn spawn_gated_memory_mcp(
+        recall_result: Value,
+        handshakes: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    ) -> (String, Arc<StdMutex<Vec<Value>>>) {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
 
         let calls = Arc::new(StdMutex::new(Vec::new()));
@@ -1070,10 +1413,18 @@ mod tests {
         let handler = move |Json(request): Json<Value>| {
             let seen = Arc::clone(&seen);
             let recall_result = recall_result.clone();
+            let handshakes = handshakes.clone();
             async move {
                 let Some(id) = request.get("id").cloned() else {
                     return StatusCode::ACCEPTED.into_response();
                 };
+                if request["method"] == "initialize"
+                    && let Some(handshakes) = handshakes
+                {
+                    let (answer, answered) = oneshot::channel();
+                    handshakes.send(answer).unwrap();
+                    answered.await.unwrap();
+                }
                 let result = match request["method"].as_str() {
                     Some("initialize") => json!({
                         "protocolVersion": request["params"]["protocolVersion"],
@@ -1135,6 +1486,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_warnings_name_the_provider_and_not_its_address() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        crate::harness::test_support::ask_every_subscriber();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // The handshake runs in a spawned task, which this runtime polls on
+        // the same thread.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let refused = MemoryMcpProvider::new(
+            "http://127.0.0.1:1/mcp?key=query-canary".to_owned(),
+            "personal".to_owned(),
+        );
+        assert_eq!(
+            refused.ensure_connected().await,
+            Err(BellProviderError::Transport)
+        );
+
+        // Repeats the request line in its answer, as some servers do.
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                "Cannot POST /mcp?key=query-canary",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let echoing = MemoryMcpProvider::new(
+            format!("http://{address}/mcp?key=query-canary"),
+            "echoing".to_owned(),
+        );
+        assert_eq!(
+            echoing.ensure_connected().await,
+            Err(BellProviderError::Transport)
+        );
+
+        // Accepts the connection and never answers it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = MemoryMcpProvider::new(
+            format!(
+                "http://{}/mcp?key=query-canary",
+                listener.local_addr().unwrap()
+            ),
+            "shared".to_owned(),
+        );
+        tokio::time::pause();
+        assert_eq!(
+            hanging.ensure_connected().await,
+            Err(BellProviderError::TimedOut)
+        );
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        // rmcp logs under its own target, which Dione's default filter leaves out.
+        let warnings: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("bell provider"))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{log}");
+        assert!(warnings[0].contains("provider=personal"), "{log}");
+        assert!(warnings[0].contains("Connection refused"), "{log}");
+        assert!(warnings[1].contains("provider=echoing"), "{log}");
+        assert!(warnings[1].contains("HTTP 404"), "{log}");
+        assert!(warnings[2].contains("provider=shared"), "{log}");
+        for warning in warnings {
+            assert!(!warning.contains("query-canary"), "{warning}");
+            assert!(!warning.contains("://"), "{warning}");
+        }
+    }
+
+    #[tokio::test]
     async fn multi_provider_connect_error_reports_error_not_timeout() {
         // A provider pointing at a refused port produces Error, not Timeout.
         let registry = BellEvaluator::default();
@@ -1150,7 +1588,7 @@ mod tests {
             channel_overrides: vec![],
             max_semantic_distance: 0.3,
             max_bells: 3,
-            deadline_ms: 300,
+            deadline_ms: 2_000,
         };
         let providers = registry.providers_for(&cfg).await;
         let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
@@ -1166,33 +1604,130 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_provider_mixed_ready_and_error_reports_partial_error() {
-        // One provider connects (mock), one refuses → PartialError, not PartialTimeout.
-        let registry = BellEvaluator::default();
-        let cfg = BellRingsConfig {
-            enabled: true,
-            mode: crate::config::BellMode::Live,
-            providers: vec![BellProviderConfig {
-                url: BellProviderUrl::parse("http://127.0.0.1:1/mcp").unwrap(),
-                scope: BellScope::parse("error-scope").unwrap(),
-                alias: None,
-            }],
-            trigger: crate::config::BellTrigger::Directed,
-            channel_overrides: vec![],
-            max_semantic_distance: 0.3,
-            max_bells: 3,
-            deadline_ms: 300,
+    async fn a_provider_that_was_off_or_removed_starts_a_new_session() {
+        let turn_off: fn(&mut BellRingsConfig) = |config| config.enabled = false;
+        let remove: fn(&mut BellRingsConfig) = |config| config.providers.clear();
+        for (name, change) in [("off", turn_off), ("removed", remove)] {
+            let (handshake_tx, mut handshakes) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+            let started = Arc::new(AtomicUsize::new(0));
+            let counter = started.clone();
+            tokio::spawn(async move {
+                while let Some(answer) = handshakes.recv().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = answer.send(());
+                }
+            });
+            let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+            let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+            let on = fixture_config(url);
+            let mut changed = on.clone();
+            change(&mut changed);
+
+            let evaluator = BellEvaluator::default();
+            for (config, status, sessions) in [
+                (&on, Some(BellStatus::Ok), 1),
+                (&on, Some(BellStatus::Ok), 1),
+                (&changed, None, 1),
+                (&on, Some(BellStatus::Ok), 2),
+            ] {
+                let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+                assert_eq!(evaluator.evaluate(event, config).await.2, status, "{name}");
+                assert_eq!(started.load(Ordering::SeqCst), sessions, "{name}");
+            }
+        }
+    }
+
+    /// Shadow rings its bells in the background. The sessions must still follow
+    /// the events in order (#249).
+    #[tokio::test]
+    async fn bells_off_in_shadow_mode_end_the_session_before_the_next_event() {
+        let (handshake_tx, mut handshakes) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        let started = Arc::new(AtomicUsize::new(0));
+        let counter = started.clone();
+        tokio::spawn(async move {
+            while let Some(answer) = handshakes.recv().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = answer.send(());
+            }
+        });
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+        let evaluator = Arc::new(BellEvaluator::default());
+        for (mode, enabled, status, sessions) in [
+            (BellMode::Live, true, Some(BellStatus::Ok), 1),
+            (BellMode::Shadow, false, None, 1),
+            (BellMode::Live, true, Some(BellStatus::Ok), 2),
+        ] {
+            let mut raw = Config {
+                bell_rings: fixture_config(url.clone()),
+                ..Config::default()
+            };
+            raw.bell_rings.mode = mode;
+            raw.bell_rings.enabled = enabled;
+            let config = LoadedConfig::from_raw(raw);
+            let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+            let NotificationEvent::Message(rung) =
+                crate::mcp::server::prepare_bells(event, &config, &evaluator).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(rung.bells_status, status);
+            assert_eq!(started.load(Ordering::SeqCst), sessions);
+        }
+    }
+
+    #[tokio::test]
+    async fn providers_that_differ_only_in_alias_connect_at_the_same_time() {
+        let (handshake_tx, mut handshakes) = mpsc::unbounded_channel();
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+        let mut config = fixture_config(url);
+        config.deadline_ms = 10_000;
+        let mut other = config.providers[0].clone();
+        other.alias = Some("other".to_owned());
+        config.providers.push(other);
+
+        let evaluator = BellEvaluator::default();
+        let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+        // Neither handshake is answered until both have started.
+        let answer_both = async {
+            let first: oneshot::Sender<()> = handshakes.recv().await.unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
+                .await
+                .expect("the second provider doesn't wait for the first")
+                .unwrap();
+            first.send(()).unwrap();
+            second.send(()).unwrap();
         };
-        let providers = registry.providers_for(&cfg).await;
+        let ((_, bells, status), ()) =
+            tokio::join!(evaluator.evaluate(event, &config), answer_both);
+
+        assert_eq!(status, Some(BellStatus::Ok));
+        let mut aliases: Vec<_> = bells
+            .iter()
+            .map(|bell| bell.provider_alias.as_str())
+            .collect();
+        aliases.sort_unstable();
+        assert_eq!(aliases, ["other", "scope-a"]);
+    }
+
+    #[tokio::test]
+    async fn multi_provider_mixed_ready_and_error_reports_partial_error() {
+        // One provider answers and one refuses the connection.
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_memory_mcp(recalled).await;
+        let mut cfg = fixture_config(url);
+        cfg.providers.push(BellProviderConfig {
+            url: BellProviderUrl::parse("http://127.0.0.1:1/mcp").unwrap(),
+            scope: BellScope::parse("error-scope").unwrap(),
+            alias: None,
+        });
+        let providers = BellEvaluator::default().providers_for(&cfg).await;
         let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
 
-        let (_, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
+        let (bells, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
 
-        // All providers errored (none connected) → Error, not Timeout
-        assert_eq!(
-            status,
-            BellStatus::Error,
-            "all-error (no timeouts) should produce Error, got {status:?}"
-        );
+        assert_eq!(bells.len(), 1);
+        assert_eq!(status, BellStatus::PartialError);
     }
 }

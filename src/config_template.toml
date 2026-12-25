@@ -4,6 +4,14 @@
 # IANA timezone for timestamps (e.g. "America/Los_Angeles"). Defaults to UTC.
 # timezone = "America/Los_Angeles"
 
+# Optional selected-job CI adapter. OMIT this entire table to keep it inactive.
+# All static fields are startup-only; changing/removing the table needs a restart.
+# [ci]
+# source_url = "https://forgejo.example/"  # HTTPS origin, no credentials/query/path.
+# repository = "owner/repository"         # Exactly one repository.
+# listen_addr = "127.0.0.1:3981"           # Default; review any external exposure.
+# Supply DIONE_CI_READ_TOKEN and DIONE_CI_WEBHOOK_SECRET in the environment only.
+
 [teams]
 # Required when TEAMS_APP_ID enables Teams. Native IDs are preserved exactly.
 # Admission changes require restarting Dione; an empty list denies startup.
@@ -21,9 +29,14 @@ free_response_channels = []
 allowed_users = []
 admins = []
 
+# Turn a plugin off and keep its settings. Changes need a restart.
+# [plugins]
+# off = ["periapsis"]
+
 [periapsis]
 # Used when PERIAPSIS_BODY_TOKEN enables the voice endpoint, which listens on
-# PERIAPSIS_LISTEN_ADDR (default 127.0.0.1:3979). Put TLS in front of it.
+# PERIAPSIS_LISTEN_ADDR (default 127.0.0.1:3979). The link is not encrypted, so
+# only a loopback address is accepted. See the README for a bridge elsewhere.
 # body and construct are required then. Changes need a restart.
 # body = "my-body"
 # construct = "MyConstruct"
@@ -93,6 +106,9 @@ deadline_ms = 300       # total evaluation deadline in ms (max 2000)
 # Set to a Discord channel ID to enable alerts. Empty = disabled.
 # [phantom_canary]
 # alert_channel_id = "1530112900818145300"
+# Seconds before the same alert is posted again. Repeats are counted, and the
+# next alert says how many. 0 posts every one; a day (86400) is the most.
+# repeat_window_seconds = 300
 
 [access]
 dm_policy = "queue"     # "queue", "drop", or "disabled"
@@ -109,9 +125,12 @@ trusted_webhook_creators = ["466378653216014359"]   # PluralKit
 # id = ""               # Discord channel ID
 # require_mention = true
 # coordinate = "claim-once"   # name of a [coordination.*] block; absent = no reply coordination
+# mention_exempt = []   # user IDs heard without a mention; every other rule still applies
 # allow_from = []       # Discord user IDs (direct messages)
-# allow_pk_systems = [] # PluralKit system UUIDs (8-4-4-4-12 hex) or 5-char short IDs
-# allow_pk_members = [] # PluralKit member UUIDs (8-4-4-4-12 hex) or 5-char short IDs
+# allow_pk_systems = [] # full PluralKit system UUIDs (8-4-4-4-12 hex), not 5-char short IDs
+# allow_pk_members = [] # full PluralKit member UUIDs (8-4-4-4-12 hex), not 5-char short IDs
+# # Find a full UUID in the "uuid" field of PluralKit's API:
+# # https://api.pluralkit.me/v2/systems/<short ID> or .../v2/members/<short ID>
 # # Identity semantics: if ANY list is non-empty, only matching identities are
 # # admitted. PK system/member selectors use OR logic — any match admits.
 # # Missing or failed webhook-creator observation -> drop.
@@ -142,6 +161,7 @@ text_chunk_limit = 2000
 #   "always" (default) — every event gets the preamble
 #   "first"  — only the first event after session start
 #   "never"  — no preamble (advanced/unsupported)
+# An edit to these two settings takes effect with the next event.
 # preamble_mode = "always"
 # Template text prepended to event payloads. Capped at 1024 bytes;
 # oversized values are truncated at a character boundary.

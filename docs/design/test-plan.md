@@ -66,7 +66,7 @@ lightweight threat model in [threat-model.md](threat-model.md).
 | TC-13 | R-14 | Unit | Permission request NOT sent to non-admin allowlisted user | Yes |
 | TC-14 | R-15 | Unit | Button click from admin → accepted (forwarded to MCP) | Yes |
 | TC-15 | R-15 | Unit | Button click from non-admin → rejected (ephemeral error) | Yes |
-| TC-40 | R-39 | Unit | Stale permissions pruned after 5-minute sweep | Yes |
+| TC-40 | R-39 | Unit | Withdrawn in #82 with the sweep it tested | No |
 
 ### File Handling
 
@@ -115,6 +115,9 @@ lightweight threat model in [threat-model.md](threat-model.md).
 |----|-------------|------|-------------|-----------|
 | TC-70 | R-32 | Integration | Reaction on bot message → notification emitted | Yes |
 | TC-71 | R-32 | Integration | Reaction on non-bot message → no notification | Yes |
+| TC-71a | R-32 | Unit | Reaction in an unconfigured channel, from outside the channel's allow_from, or in a DM from an unknown user → Drop | Yes |
+| TC-71b | R-32 | Unit | Reaction in a require_mention channel → Deliver | Yes |
+| TC-71c | R-32 | Unit | Reactions are rate-limited apart from the user's messages; the bot's own aren't limited | Yes |
 
 ### Voice Messages
 

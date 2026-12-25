@@ -101,13 +101,12 @@ fn observed_message(attachments: Value) -> Value {
     json!({"id":"9001","channel_id":"42","author":{"id":"80","username":"fixture","discriminator":"0","avatar":null,"bot":false},"content":"observed","timestamp":"2026-08-15T09:00:00+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":attachments,"embeds":[],"pinned":false,"type":0})
 }
 
-#[tokio::test]
-async fn registered_queries_parse_execute_project_and_reload_policy() {
+/// Serves `message` for every v1 read route and registers the query tools against it.
+async fn single_message_registry(
+    message: Value,
+) -> (ToolRegistry, tokio::task::JoinHandle<()>, tempfile::TempDir) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let attachment_url = format!("{base}/bytes");
-    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let captured = requests.clone();
     let server = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
@@ -120,21 +119,11 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
                     break;
                 }
             }
-            captured.lock().unwrap().push(line.trim().to_owned());
             let path = line.split_whitespace().nth(1).unwrap();
-            let message = observed_message(json!([]));
-            let body = if path == "/bytes" {
-                "attachment bytes".to_owned()
-            } else if path.starts_with("/api/v10/guilds/7/messages/search?") {
+            let body = if path.starts_with("/api/v10/guilds/7/messages/search?") {
                 json!({"messages":[[message]]}).to_string()
-            } else if path == "/api/v10/channels/42/messages/8" {
-                {
-                    let mut message = observed_message(
-                        json!([{"id":"1","filename":"captured.txt","size":16,"url":attachment_url,"proxy_url":attachment_url,"content_type":"text/plain"}]),
-                    );
-                    message["id"] = json!("8");
-                    message.to_string()
-                }
+            } else if path == "/api/v10/guilds/7/channels" {
+                json!([{"id":"42","guild_id":"7","name":"fixture","type":0,"parent_id":null,"position":0,"permission_overwrites":[]}]).to_string()
             } else if path == "/api/v10/channels/42/messages/9001" {
                 message.to_string()
             } else if path == "/api/v10/channels/42/pins"
@@ -182,12 +171,158 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         ),
     )
     .unwrap();
+    (registry, server, directory)
+}
+
+/// TC-02: every v1 read shows a webhook's rich embed text.
+#[tokio::test]
+async fn v1_reads_project_rich_embed_text() {
+    // Held for the whole test: it publishes the process-wide configuration.
+    let _configuration = crate::config::config_cache_guard_async().await;
+    let mut message = observed_message(json!([]));
+    message["content"] = json!("");
+    message["author"]["bot"] = json!(true);
+    message["webhook_id"] = json!("40");
+    message["embeds"] = json!([
+        {"type":"rich","title":"[FIRING:1] NodeDiskPressure warning",
+            "description":"Disk pressure on example-node-01.","color":15_158_332,
+            "author":{"name":"Hidden Author Name"},"thumbnail":{"url":"https://example.invalid/hidden.png"}},
+        {"type":"link","title":"Hidden unfurl","url":"https://example.invalid/unfurl"},
+    ]);
+    let (registry, server, _directory) = single_message_registry(message).await;
+    let embeds = json!([{"title":"[FIRING:1] NodeDiskPressure warning",
+        "description":"Disk pressure on example-node-01."}]);
+    for (name, args, pointer) in [
+        (
+            "fetch_messages",
+            json!({"channel_id":"42"}),
+            "/messages/0/embeds",
+        ),
+        (
+            "fetch_new_since",
+            json!({"channel_id":"42","after_message_id":"7"}),
+            "/messages/0/embeds",
+        ),
+        (
+            "fetch_pins",
+            json!({"channel_id":"42"}),
+            "/messages/0/embeds",
+        ),
+        (
+            "get_message",
+            json!({"channel_id":"42","message_id":"9001"}),
+            "/embeds",
+        ),
+        (
+            "search_messages",
+            json!({"guild_id":"7","content":"disk"}),
+            "/messages/0/embeds",
+        ),
+    ] {
+        let result = registry.find(name).unwrap().call(&args).await.unwrap();
+        assert_eq!(result.pointer(pointer), Some(&embeds), "{name}: {result}");
+        let text = result.to_string();
+        assert!(!text.contains("Hidden"), "{name}: {text}");
+        assert!(!text.contains("embeds_truncated"), "{name}: {text}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn registered_queries_parse_execute_project_and_reload_policy() {
+    // Held for the whole test: it publishes the process-wide configuration.
+    let _configuration = crate::config::config_cache_guard_async().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let attachment_url = format!("{base}/bytes");
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured = requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            captured.lock().unwrap().push(line.trim().to_owned());
+            let path = line.split_whitespace().nth(1).unwrap();
+            let message = observed_message(json!([]));
+            let body = if path == "/bytes" {
+                "attachment bytes".to_owned()
+            } else if path.starts_with("/api/v10/guilds/7/messages/search?") {
+                json!({"messages":[[message]]}).to_string()
+            } else if path == "/api/v10/guilds/7/channels" {
+                json!([{"id":"42","guild_id":"7","name":"fixture","type":0,"parent_id":null,"position":0,"permission_overwrites":[]}]).to_string()
+            } else if path == "/api/v10/channels/42/messages/8" {
+                {
+                    let mut message = observed_message(
+                        json!([{"id":"1","filename":"captured.txt","size":16,"url":attachment_url,"proxy_url":attachment_url,"content_type":"text/plain"}]),
+                    );
+                    message["id"] = json!("8");
+                    message.to_string()
+                }
+            } else if path == "/api/v10/channels/42/messages/9001" {
+                message.to_string()
+            } else if path == "/api/v10/channels/42/pins"
+                || path.starts_with("/api/v10/channels/42/messages?")
+            {
+                json!([message]).to_string()
+            } else {
+                panic!("unexpected fixture request: {line}")
+            };
+            reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let state_dir = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).unwrap();
+    tokio::fs::write(
+        state_dir.join("config.toml"),
+        "[delivery]\nevidence_markers_enabled = false\n\n[[channels]]\nid = \"42\"\n",
+    )
+    .await
+    .unwrap();
+    let (_, error) = crate::config::reload_config(&state_dir).await;
+    assert!(error.is_none(), "{error:?}");
+    // Refusing the revoked channel must not need a lookup of its own.
+    let state = crate::state::new_state();
+    state.write().await.record_thread_parent(42, None);
+    let services = Arc::new(ReplyServices::new(
+        Arc::new(
+            serenity::http::HttpBuilder::new("fake")
+                .proxy(&base)
+                .ratelimiter_disabled(true)
+                .build(),
+        ),
+        state,
+        state_dir.clone(),
+        Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
+        Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        None,
+    ));
+    let registry = ToolRegistry::new(
+        &HarnessConnection::claude(),
+        registrations_with_search(
+            services,
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
+            search::SearchTransport::local(format!("{base}/api/v10")),
+        ),
+    )
+    .unwrap();
     for name in [
         "fetch_messages",
         "fetch_new_since",
         "fetch_pins",
         "download_attachment",
         "get_message",
+        "get_reactions",
         "search_messages",
     ] {
         let error = registry
@@ -281,11 +416,12 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         json!({"messages":[searched_message],"count":1,"offset":0,"has_more":false})
     );
     let observed = requests.lock().unwrap().clone();
-    assert_eq!(observed.len(), 7);
+    assert_eq!(observed.len(), 8);
     assert!(observed[0].contains("limit=20"));
     assert!(observed[1].contains("limit=1"));
     assert!(observed[1].contains("after=7"));
-    assert!(observed[6].contains("content=needle"));
+    assert!(observed[7].contains("content=needle"));
+    assert!(observed[7].contains("channel_id=42"));
     tokio::fs::write(
         state_dir.join("config.toml"),
         "channels = []\n[delivery]\nevidence_markers_enabled = false\n",
@@ -301,17 +437,23 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         .await
         .unwrap();
     assert!(denied["error"].as_str().unwrap().contains("42"));
-    assert_eq!(requests.lock().unwrap().len(), 7);
-    assert_eq!(
-        registry
-            .find("search_messages")
-            .unwrap()
-            .call(&json!({"guild_id":"7","content":"needle"}))
-            .await
-            .unwrap(),
-        json!({"messages":[],"count":0,"offset":0,"has_more":false})
-    );
     assert_eq!(requests.lock().unwrap().len(), 8);
+    let refused = registry
+        .find("search_messages")
+        .unwrap()
+        .call(&json!({"guild_id":"7","content":"needle"}))
+        .await
+        .unwrap();
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("nothing to search"),
+        "{refused}"
+    );
+    let observed = requests.lock().unwrap().clone();
+    assert_eq!(observed.len(), 9, "no search without a readable channel");
+    assert!(observed[8].contains("/guilds/7/channels"));
     server.abort();
 }
 
@@ -353,6 +495,8 @@ fn malformed_search_retains_field_path_and_concrete_cause() {
 
 #[tokio::test]
 async fn registered_queries_reject_wrong_observations_before_receipts_or_downloads() {
+    // Held for the whole test: it publishes the process-wide configuration.
+    let _configuration = crate::config::config_cache_guard_async().await;
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         wrong_observation_exchange(),

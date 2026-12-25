@@ -12,9 +12,15 @@ name: Dione review receipt
 # head, base and reviews from the API, exactly as for a pull_request_target
 # event. A dispatched run's job status lands on main's commit, so the checker
 # reports a dispatched run's errors on the PR head and exits successfully.
+#
+# Each run also writes `Dione integration / Candidate merge` on the PR head
+# from Forgejo's record of linux.yml's candidate job. linux.yml dispatches
+# this file once that job finishes, and a push to main or develop re-checks
+# the open PRs into that branch, so a candidate merge of an older tip turns
+# pending.
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request_target:
     branches: [main, develop]
     types: [opened, synchronize, reopened, edited]

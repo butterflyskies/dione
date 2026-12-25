@@ -32,6 +32,14 @@ fn event(activity: &str, is_admin: bool) -> InboxEvent {
     InboxEvent::new(key, format!("body {activity}"), meta).unwrap()
 }
 
+fn stored_event(name: &str) -> InboxEvent {
+    let path = format!(
+        "{}/tests/fixtures/resident-inbox/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
 /// The Claude Code end of one Dione process.
 struct Client {
     lines: Lines<BufReader<DuplexStream>>,
@@ -40,15 +48,20 @@ struct Client {
     queue: Queue,
     running: RunningClaudeInbox,
     process_shutdown: CancellationToken,
+    live: LiveDelivery,
 }
 impl Client {
     async fn start(directory: &Utf8Path) -> Self {
+        Self::start_with_buffer(directory, 64 * 1024).await
+    }
+    async fn start_with_buffer(directory: &Utf8Path, buffer: usize) -> Self {
         let inbox = ClaudeInbox::open(directory).await.unwrap();
-        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let (writer, reader) = tokio::io::duplex(buffer);
         let process_shutdown = CancellationToken::new();
         let admission = inbox.admission();
         let link = inbox.link();
         let queue = inbox.queue.clone();
+        let live = inbox.live_delivery();
         let running = inbox.start(ProtocolOutput::new(writer), process_shutdown.clone());
         Self {
             lines: BufReader::new(reader).lines(),
@@ -57,6 +70,7 @@ impl Client {
             queue,
             running,
             process_shutdown,
+            live,
         }
     }
     async fn admit(&self, activity: &str) -> Result<Admission, InboxError> {
@@ -214,6 +228,116 @@ async fn restart_delivers_a_never_written_event_once() {
     third.stop().await;
 }
 
+async fn assert_shutdown_drains_pump_operation(abort_pump: bool) {
+    let directory = TempDir::new().unwrap();
+    let inbox = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    let queue = inbox.queue.clone();
+    let admission = inbox.admission();
+    let link = inbox.link();
+    let (entered, release) = queue.test_pause_owned_completion(false);
+    let running = inbox.start(
+        ProtocolOutput::new(tokio::io::sink()),
+        CancellationToken::new(),
+    );
+    link.initialized();
+    timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    if abort_pump {
+        running.pump.abort();
+    }
+    let mut shutdown = tokio::spawn(running.shutdown());
+    timeout(Duration::from_secs(5), link.stopped.cancelled())
+        .await
+        .unwrap();
+    let pending = timeout(Duration::from_millis(100), &mut shutdown)
+        .await
+        .is_err();
+    let refused = admission
+        .admit(event("late", false), None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, InboxErrorKind::Unavailable);
+    release.send(()).unwrap();
+    let result = if pending {
+        timeout(Duration::from_secs(5), shutdown)
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        // The completed join result was consumed by the discriminator above.
+        Ok(())
+    };
+    queue.drain_owned().await;
+    drop(admission);
+    drop(queue);
+    let reopened = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    assert!(reopened.queue.test_snapshot().await.entries.is_empty());
+    assert!(
+        pending,
+        "shutdown returned while accepted pump work still held its completion gate"
+    );
+    if abort_pump {
+        assert!(matches!(result, Err(ClaudeInboxError::Worker(error)) if error.is_cancelled()));
+    } else {
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_drains_accepted_pump_work_before_returning() {
+    assert_shutdown_drains_pump_operation(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_accepted_pump_work_before_returning_worker_error() {
+    assert_shutdown_drains_pump_operation(true).await;
+}
+
+#[tokio::test]
+async fn canceling_shutdown_does_not_cancel_accepted_admission() {
+    let directory = TempDir::new().unwrap();
+    let inbox = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    let queue = inbox.queue.clone();
+    let admission = inbox.admission();
+    let (entered, release) = queue.test_pause_owned_completion(false);
+    let running = inbox.start(
+        ProtocolOutput::new(tokio::io::sink()),
+        CancellationToken::new(),
+    );
+    let request = tokio::spawn(async move { admission.admit(event("kept", false), None).await });
+    timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut shutdown = tokio::spawn(running.shutdown());
+    let pending = timeout(Duration::from_millis(100), &mut shutdown)
+        .await
+        .is_err();
+    if pending {
+        shutdown.abort();
+        assert!(shutdown.await.unwrap_err().is_cancelled());
+    }
+    release.send(()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Admission::Committed
+    ));
+    queue.drain_owned().await;
+    drop(queue);
+    let reopened = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    assert_eq!(reopened.queue.test_snapshot().await.entries.len(), 1);
+    assert!(
+        pending,
+        "shutdown returned before the accepted admission completed"
+    );
+}
+
 #[tokio::test]
 async fn a_retried_event_is_a_duplicate_and_writes_nothing() {
     let directory = TempDir::new().unwrap();
@@ -327,33 +451,136 @@ async fn disconnect_stops_delivery_and_refuses_admission() {
 }
 
 #[tokio::test]
-async fn a_storage_failure_stops_the_process_and_the_next_one_replays() {
+async fn a_storage_failure_is_reported_and_delivery_resumes_without_a_restart() {
     let directory = TempDir::new().unwrap();
-    let mut failing = Client::start(&path(&directory)).await;
-    assert!(matches!(
-        failing.admit("kept").await.unwrap(),
-        Admission::Committed
-    ));
-    failing
+    let mut client = Client::start(&path(&directory)).await;
+    for activity in ["first", "second"] {
+        assert!(matches!(
+            client.admit(activity).await.unwrap(),
+            Admission::Committed
+        ));
+    }
+    client
         .queue
         .test_set_persist_failure(Some(PersistFailure::BeforeWrite))
         .await;
-    failing.link.initialized();
-    timeout(Duration::from_secs(5), failing.process_shutdown.cancelled())
-        .await
-        .unwrap();
-    failing.assert_quiet().await;
-    let refused = failing.admit("late").await.unwrap_err();
-    assert_eq!(refused.kind, InboxErrorKind::Unavailable);
-    assert!(matches!(
-        failing.running.shutdown().await,
-        Err(ClaudeInboxError::Queue(_))
-    ));
-    drop(failing.queue);
-    drop(failing.admission);
+    client.link.initialized();
+    let down = client.frame().await;
+    assert_eq!(down["params"]["meta"]["type"], "live_delivery");
+    let text = down["params"]["content"].as_str().unwrap();
+    assert!(text.contains("live delivery is down"), "{text}");
+    assert_eq!(client.live.status()["state"], "retrying");
+    client.assert_quiet().await;
+    assert!(!client.process_shutdown.is_cancelled());
 
-    let mut next = Client::start(&path(&directory)).await;
-    next.link.initialized();
-    assert_eq!(next.message_id().await, "kept");
-    next.stop().await;
+    client.queue.test_set_persist_failure(None).await;
+    assert_eq!(client.message_id().await, "first");
+    let up = client.frame().await;
+    assert_eq!(
+        up["params"]["content"],
+        "Dione's live delivery works again."
+    );
+    assert_eq!(client.message_id().await, "second");
+    client.drained().await;
+    assert_eq!(client.live.status()["state"], "running");
+    assert!(!client.process_shutdown.is_cancelled());
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn an_event_whose_acknowledgement_failed_is_not_shown_twice() {
+    let directory = TempDir::new().unwrap();
+    // The buffer is smaller than a frame, so the pump waits in the write until
+    // the test reads, and the save that fails is the acknowledgement.
+    let mut client = Client::start_with_buffer(&path(&directory), 16).await;
+    for activity in ["first", "second"] {
+        client.admit(activity).await.unwrap();
+    }
+    client.link.initialized();
+    timeout(Duration::from_secs(5), async {
+        while client.queue.test_snapshot().await.entries[0]
+            .lease
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client
+        .queue
+        .test_set_persist_failure(Some(PersistFailure::BeforeWrite))
+        .await;
+    assert_eq!(client.message_id().await, "first");
+    let down = client.frame().await;
+    assert_eq!(down["params"]["meta"]["type"], "live_delivery");
+
+    client.queue.test_set_persist_failure(None).await;
+    let up = client.frame().await;
+    assert_eq!(
+        up["params"]["content"],
+        "Dione's live delivery works again."
+    );
+    assert_eq!(client.message_id().await, "second");
+    client.drained().await;
+    client.stop().await;
+}
+
+/// A plugin's event, one from a plugin this build doesn't have included,
+/// reloads from disk beside Slack's, arrives in turn, and leaves the inbox.
+#[tokio::test]
+async fn plugin_events_reload_beside_platform_events_and_leave_the_inbox() {
+    let directory = TempDir::new().unwrap();
+    let stored = [
+        stored_event("periapsis-event.json"),
+        serde_json::from_value(json!({
+            "key": { "provider": "not_installed", "id": { "number": 1 } },
+            "content": "words from a plugin",
+            "meta": { "provider": "not_installed" }
+        }))
+        .unwrap(),
+        stored_event("slack-event.json"),
+    ];
+    let first = Client::start(&path(&directory)).await;
+    for event in &stored {
+        assert!(matches!(
+            first.admission.admit(event.clone(), None).await.unwrap(),
+            Admission::Committed
+        ));
+    }
+    first.stop().await;
+
+    let mut client = Client::start(&path(&directory)).await;
+    client.link.initialized();
+    for event in &stored {
+        assert_eq!(client.frame().await["params"]["content"], event.content());
+    }
+    client.drained().await;
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn raw_ambiguous_queue_errors_never_flatten_into_precommit_refusals() {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let lost = task.await.unwrap_err();
+    for kind in [
+        crate::durable::QueueErrorKind::DurabilityUncertain(std::io::Error::other(
+            "synthetic sync fault",
+        )),
+        crate::durable::QueueErrorKind::CompletionUnknown(lost),
+    ] {
+        let visible = matches!(
+            &kind,
+            crate::durable::QueueErrorKind::DurabilityUncertain(_)
+        );
+        let error = crate::durable::QueueError::new("synthetic admission boundary", kind);
+        let result = admission(Err(error));
+        let cause = match result {
+            Ok(Admission::CommittedDurabilityUncertain(cause)) if visible => cause,
+            Ok(Admission::CompletionUnknown(cause)) if !visible => cause,
+            other => panic!("ambiguous admission flattened: {other:?}"),
+        };
+        assert!(cause.downcast_ref::<QueueError>().is_some());
+    }
 }

@@ -6,13 +6,13 @@
 
 use crate::{
     durable::QueueErrorKind,
-    periapsis::{self, BodyName, TurnNumber},
     slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs},
     teams::{ActivityId, BotId, ConversationId, TenantId},
 };
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeStruct};
+use serde_json::{Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
@@ -29,7 +29,8 @@ const HOST_META_KEYS: [&str; 4] = ["mcp_session_id", "binding_id", "event_id", "
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawInboxEvent")]
 pub(crate) struct InboxEvent {
-    /// Dedupe identity. The host compares it and stores it, never reads it.
+    /// Dedupe identity. The host compares it and stores it. The Oh My Pi
+    /// forwarder also checks whether it is a plugin's, and no host reads its `id`.
     key: ProviderEventKey,
     /// Message body. At most 262_144 bytes.
     content: String,
@@ -318,9 +319,26 @@ impl Inbox {
     }
 }
 
+/// The providers whose keys core types. Any other provider name is a plugin's.
+const CORE_PROVIDERS: [&str; 3] = ["forgejo_ci", "teams", "slack"];
+
+/// The dedupe identity, stored as `{"provider": <name>, "id": {..}}`.
+///
+/// The derives are `remote`, which makes them inherent functions. The trait
+/// impls below call them for core's variants and handle `Plugin` themselves.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "provider", content = "id", rename_all = "snake_case")]
+#[serde(
+    remote = "Self",
+    tag = "provider",
+    content = "id",
+    rename_all = "snake_case"
+)]
 pub(crate) enum ProviderEventKey {
+    /// One explicit selected-job wait on the configured Forgejo source.
+    ForgejoCi {
+        scope: crate::ci::CiScope,
+        request: crate::ci::WaitId,
+    },
     Teams {
         tenant_id: TenantId,
         bot_id: BotId,
@@ -334,25 +352,53 @@ pub(crate) enum ProviderEventKey {
         message_ts: SlackTs,
         revision: SlackRevision,
     },
-    /// One thing a voice body reported for one turn of one conversation.
-    Periapsis {
-        body: BodyName,
-        conversation: periapsis::ConversationId,
-        turn: TurnNumber,
-        kind: PeriapsisEventKind,
+    /// A plugin's event. The plugin chooses and checks its `id`, and core only
+    /// compares and stores it. `provider` is never one of [`CORE_PROVIDERS`].
+    #[serde(skip)]
+    Plugin {
+        provider: String,
+        id: Map<String, Value>,
     },
 }
 
-/// Which of a voice turn's frames an event records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PeriapsisEventKind {
-    /// A person finished saying something; the turn opened.
-    Heard,
-    /// The body stopped playing the reply for a reason other than speech.
-    Played,
-    /// The person spoke before the turn finished.
-    Interrupted,
+impl Serialize for ProviderEventKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::ForgejoCi { .. } | Self::Teams { .. } | Self::Slack { .. } => {
+                Self::serialize(self, serializer)
+            }
+            Self::Plugin { provider, id } => {
+                let mut key = serializer.serialize_struct("ProviderEventKey", 2)?;
+                key.serialize_field("provider", provider)?;
+                key.serialize_field("id", id)?;
+                key.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderEventKey {
+    /// Only a provider name core doesn't know is read as a plugin's. A core
+    /// provider's malformed key is an error, never a plugin's key.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct PluginKey {
+            provider: String,
+            id: Map<String, Value>,
+        }
+        let stored = Value::deserialize(deserializer)?;
+        let plugin = stored
+            .get("provider")
+            .and_then(Value::as_str)
+            .is_some_and(|provider| !CORE_PROVIDERS.contains(&provider));
+        let key = if plugin {
+            PluginKey::deserialize(stored)
+                .map(|PluginKey { provider, id }| Self::Plugin { provider, id })
+        } else {
+            Self::deserialize(stored)
+        };
+        key.map_err(de::Error::custom)
+    }
 }
 
 impl ProviderEventKey {
@@ -452,50 +498,6 @@ mod tests {
         assert!(serde_json::from_value::<ProviderEventKey>(float).is_err());
     }
 
-    #[test]
-    fn periapsis_keys_round_trip_and_separate_kinds_and_turns() {
-        let key = |turn: u32, kind: PeriapsisEventKind| ProviderEventKey::Periapsis {
-            body: "test-body".parse().unwrap(),
-            conversation: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
-            turn: TurnNumber::new(turn).unwrap(),
-            kind,
-        };
-        let heard = key(3, PeriapsisEventKind::Heard);
-        let wire = json!({
-            "provider": "periapsis",
-            "id": {
-                "body": "test-body",
-                "conversation": "00000000-0000-4000-8000-000000000001",
-                "turn": 3,
-                "kind": "heard"
-            }
-        });
-        assert_eq!(serde_json::to_value(&heard).unwrap(), wire);
-        assert_eq!(
-            serde_json::from_value::<ProviderEventKey>(wire.clone()).unwrap(),
-            heard
-        );
-        assert_ne!(heard, key(3, PeriapsisEventKind::Played));
-        assert_ne!(heard, key(4, PeriapsisEventKind::Heard));
-        assert_ne!(
-            key(3, PeriapsisEventKind::Played),
-            key(3, PeriapsisEventKind::Interrupted)
-        );
-        for (field, invalid) in [
-            ("body", json!("Test Body")),
-            ("conversation", json!("not-a-uuid")),
-            ("turn", json!(0)),
-            ("kind", json!("ended")),
-        ] {
-            let mut value = wire.clone();
-            value["id"][field] = invalid;
-            assert!(
-                serde_json::from_value::<ProviderEventKey>(value).is_err(),
-                "{field}"
-            );
-        }
-    }
-
     fn teams_key() -> ProviderEventKey {
         ProviderEventKey::teams(
             "tenant".parse().unwrap(),
@@ -503,6 +505,95 @@ mod tests {
             "conversation".parse().unwrap(),
             "activity".parse().unwrap(),
         )
+    }
+
+    /// One key of every variant core types.
+    fn core_keys() -> Vec<ProviderEventKey> {
+        vec![
+            ProviderEventKey::ForgejoCi {
+                scope: "a".repeat(64).try_into().unwrap(),
+                request: "a68e0022-3afe-414b-9e02-e5c7e9fad701"
+                    .to_owned()
+                    .try_into()
+                    .unwrap(),
+            },
+            teams_key(),
+            ProviderEventKey::Slack {
+                team_id: "T1".parse().unwrap(),
+                channel_id: "C1".parse().unwrap(),
+                message_ts: "1700000000.000100".parse().unwrap(),
+                revision: SlackRevision::Posted,
+            },
+        ]
+    }
+
+    /// serde names every variant it reads when it meets one it doesn't know,
+    /// so a variant with no key in `core_keys` fails here. The bare
+    /// `ProviderEventKey::deserialize` is the derived function, which reads
+    /// core's variants only.
+    #[test]
+    fn every_core_provider_reads_back_as_its_typed_key() {
+        let error = ProviderEventKey::deserialize(json!({ "provider": "nobody", "id": {} }))
+            .unwrap_err()
+            .to_string();
+        // "unknown variant `nobody`, expected one of `forgejo_ci`, `teams`, `slack`"
+        let derived: Vec<&str> = error.split('`').skip(3).step_by(2).collect();
+        let mut sampled = Vec::new();
+        for key in core_keys() {
+            let stored = serde_json::to_value(&key).unwrap();
+            sampled.push(stored["provider"].as_str().unwrap().to_owned());
+            assert_eq!(
+                serde_json::from_value::<ProviderEventKey>(stored).unwrap(),
+                key
+            );
+        }
+        assert_eq!(sampled, derived, "{error}");
+    }
+
+    #[test]
+    fn a_malformed_core_key_is_refused_rather_than_read_as_a_plugins() {
+        for key in core_keys() {
+            let provider = serde_json::to_value(&key).unwrap()["provider"].clone();
+            for id in [json!({}), json!({ "x": 1 }), json!("id"), json!(null)] {
+                let stored = json!({ "provider": provider, "id": id });
+                assert!(
+                    serde_json::from_value::<ProviderEventKey>(stored.clone()).is_err(),
+                    "{stored}"
+                );
+            }
+            assert!(
+                serde_json::from_value::<ProviderEventKey>(json!({ "provider": provider }))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_providers_key_keeps_its_whole_id() {
+        let stored = json!({
+            "provider": "not_installed",
+            "id": { "number": 7, "flag": true, "nested": { "list": ["a"] } }
+        });
+        let key: ProviderEventKey = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&key).unwrap(), stored);
+        let mut other = stored;
+        other["id"]["number"] = json!(8);
+        assert_ne!(
+            serde_json::from_value::<ProviderEventKey>(other).unwrap(),
+            key
+        );
+
+        for broken in [
+            json!({ "provider": "not_installed" }),
+            json!({ "provider": "not_installed", "id": "7" }),
+            json!({ "provider": 7, "id": {} }),
+            json!({ "id": {} }),
+        ] {
+            assert!(
+                serde_json::from_value::<ProviderEventKey>(broken.clone()).is_err(),
+                "{broken}"
+            );
+        }
     }
 
     #[test]

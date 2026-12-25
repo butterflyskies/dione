@@ -1,20 +1,21 @@
 //! Codex queue, binding, and delivery task ownership.
 use super::{
-    HarnessConnection,
+    HarnessConnection, LiveDelivery,
+    live_delivery::Retry,
     session::{HarnessSessionError, HarnessSessionErrorKind},
-    supervise,
+    supervise_delivery,
 };
 use crate::{
     attention::delivery::AttentionDeliveryGuard,
     codex::{
-        CodexDeliveryConfig, CodexDeliveryError, CodexEventQueue, CodexThreadId,
-        run_delivery_worker,
+        CodexBindingController, CodexDeliveryConfig, CodexEventQueue, CodexQueueError,
+        CodexThreadId, run_delivery_worker,
     },
-    config::DeliveryConfig,
+    config::LoadedConfig,
     durable::EndpointId,
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use std::{env, sync::Arc};
+use std::{convert::Infallible, env, sync::Arc};
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -45,12 +46,13 @@ pub(super) struct CodexSession {
     binding_tx: watch::Sender<Option<EndpointId>>,
     binding_rx: watch::Receiver<Option<EndpointId>>,
     options: CodexSessionOptions,
+    live: LiveDelivery,
 }
 
 pub(super) struct RunningCodexSession {
     queue: CodexEventQueue,
     cancellation: CancellationToken,
-    worker: JoinHandle<Result<(), CodexDeliveryError>>,
+    worker: JoinHandle<Result<(), Infallible>>,
 }
 
 impl CodexSession {
@@ -69,11 +71,13 @@ impl CodexSession {
             binding_tx,
             binding_rx,
             options,
+            live: LiveDelivery::default(),
         })
     }
 
     pub(super) fn connection(&self) -> HarnessConnection {
         HarnessConnection::codex(self.queue.clone(), self.binding_tx.clone())
+            .with_live_delivery(self.live.clone())
     }
 
     pub(super) fn codex_admission(&self) -> CodexEventQueue {
@@ -82,11 +86,11 @@ impl CodexSession {
 
     pub(super) async fn start(
         self,
-        delivery: &DeliveryConfig,
+        published: watch::Receiver<Arc<LoadedConfig>>,
         attention: Arc<dyn AttentionDeliveryGuard>,
         process_shutdown: CancellationToken,
     ) -> Result<RunningCodexSession, HarnessSessionError> {
-        self.start_with_thread_environment(delivery, attention, process_shutdown, || {
+        self.start_with_thread_environment(published, attention, process_shutdown, || {
             env::var("CODEX_THREAD_ID").ok()
         })
         .await
@@ -94,7 +98,7 @@ impl CodexSession {
 
     async fn start_with_thread_environment(
         self,
-        delivery: &DeliveryConfig,
+        published: watch::Receiver<Arc<LoadedConfig>>,
         attention: Arc<dyn AttentionDeliveryGuard>,
         process_shutdown: CancellationToken,
         environment_thread: impl FnOnce() -> Option<String>,
@@ -102,13 +106,13 @@ impl CodexSession {
         let mut config = CodexDeliveryConfig::resolve(
             self.options.socket_path,
             self.options.legacy_scope.clone(),
+            published,
         )
         .map_err(|source| HarnessSessionError {
             kind: HarnessSessionErrorKind::Configure(source),
         })?;
-        config.preamble_mode = delivery.preamble_mode;
-        config.preamble_template = delivery.preamble_template.clone();
         config.attention_guard = Some(attention);
+        config.report_to(self.live.clone());
         let initial_thread = match self.options.initial_thread {
             Some(thread) => Some(thread),
             None => environment_thread()
@@ -118,24 +122,31 @@ impl CodexSession {
                     kind: HarnessSessionErrorKind::EnvironmentThread(source),
                 })?,
         };
-        self.queue
-            .binding_controller()
-            .bind_live_thread_and_publish(initial_thread, &self.binding_tx)
+        let controller = self.queue.binding_controller();
+        let unbound = controller
+            .bind_startup_thread_and_publish(initial_thread.clone(), &self.binding_tx)
             .await
-            .map_err(|source| HarnessSessionError {
-                kind: HarnessSessionErrorKind::InitialBinding(source),
-            })?;
+            .err()
+            .map(|error| Unbound {
+                error,
+                thread: initial_thread,
+                controller,
+                binding: self.binding_tx,
+            });
         let cancellation = CancellationToken::new();
         let queue = self.queue.clone();
-        let worker = run_delivery_worker(self.queue, config, self.binding_rx, cancellation.clone());
-        let worker = tokio::spawn(supervise(
+        let worker = tokio::spawn(supervise_delivery(
             cancellation.clone(),
             process_shutdown,
-            async move {
-                worker.await.inspect_err(
-                    |error| tracing::error!(error = %error, "Codex live delivery worker exited"),
-                )
-            },
+            self.live.clone(),
+            deliver(
+                self.queue,
+                config,
+                self.binding_rx,
+                unbound,
+                self.live,
+                cancellation.clone(),
+            ),
         ));
         Ok(RunningCodexSession {
             queue,
@@ -145,9 +156,70 @@ impl CodexSession {
     }
 }
 
+/// The thread this process was started for, not saved yet.
+struct Unbound {
+    error: CodexQueueError,
+    thread: Option<CodexThreadId>,
+    controller: CodexBindingController,
+    binding: watch::Sender<Option<EndpointId>>,
+}
+
+/// Delivers until `cancel`. A failure takes live delivery down, not Dione: it is
+/// recorded in `live` and tried again. That includes a consumer that still
+/// holds the inbox, so delivery starts by itself once that registration ends.
+async fn deliver(
+    queue: CodexEventQueue,
+    config: CodexDeliveryConfig,
+    thread_binding: watch::Receiver<Option<EndpointId>>,
+    unbound: Option<Unbound>,
+    live: LiveDelivery,
+    cancel: CancellationToken,
+) -> Result<(), Infallible> {
+    let mut retry = Retry::new(live);
+    if let Some(Unbound {
+        mut error,
+        thread,
+        controller,
+        binding,
+    }) = unbound
+    {
+        // Until the thread is saved, the inbox still names an earlier one, so
+        // the worker must not start. A session bound meanwhile counts instead,
+        // also when it is the one the inbox names.
+        loop {
+            retry.failed(&error);
+            if !retry.wait(&cancel).await {
+                return Ok(());
+            }
+            match controller
+                .bind_startup_thread_and_publish(thread.clone(), &binding)
+                .await
+            {
+                Ok(()) => break,
+                Err(next) => error = next,
+            }
+        }
+    }
+    loop {
+        let worker = run_delivery_worker(
+            queue.clone(),
+            config.clone(),
+            thread_binding.clone(),
+            cancel.clone(),
+        );
+        let Err(error) = worker.await else {
+            return Ok(());
+        };
+        retry.failed(&error);
+        if !retry.wait(&cancel).await {
+            return Ok(());
+        }
+    }
+}
+
 impl RunningCodexSession {
-    /// Stops the worker and drains the lane. The worker's own error was
-    /// logged and has already stopped the process, so only a join failure returns.
+    /// Stops the worker and drains the lane. The worker reports its own
+    /// failures through live delivery, so only a join failure returns.
     pub(super) async fn shutdown(self) -> Result<(), HarnessSessionError> {
         self.cancellation.cancel();
         let result = self
@@ -205,7 +277,7 @@ mod tests {
         let starting = tokio::spawn(async move {
             session
                 .start_with_thread_environment(
-                    &DeliveryConfig::default(),
+                    crate::config::subscribe_config(),
                     Arc::new(Guard),
                     process_shutdown,
                     || None,
@@ -291,8 +363,18 @@ mod tests {
         registration_uncertainty(true).await;
     }
 
+    async fn wait_for_state(connection: &HarnessConnection, state: &str) {
+        timeout(Duration::from_secs(20), async {
+            while connection.live_delivery().unwrap().status()["state"] != state {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("live delivery never became {state}"));
+    }
+
     #[tokio::test]
-    async fn harness_session_existing_public_primary_remains_a_fatal_worker_error() {
+    async fn harness_session_stays_up_beside_a_public_primary_and_delivers_once_it_expires() {
         let dir = TempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
         let session = CodexSession::prepare(&root, options(root.join("unused.sock")))
@@ -300,31 +382,175 @@ mod tests {
             .unwrap();
         let queue = session.codex_admission();
         let primary = queue
-            .register_consumer("public".into(), Duration::from_secs(300), true, false)
+            .register_consumer("public".into(), Duration::from_secs(3600), true, false)
             .await
             .unwrap();
         let connection = session.connection();
         let shutdown = CancellationToken::new();
         let running = session
             .start_with_thread_environment(
-                &DeliveryConfig::default(),
+                crate::config::subscribe_config(),
                 Arc::new(Guard),
                 shutdown.clone(),
                 || None,
             )
             .await
             .unwrap();
-        timeout(Duration::from_secs(5), shutdown.cancelled())
-            .await
-            .expect("an existing public primary must remain fatal to resident registration");
+        wait_for_state(&connection, "retrying").await;
         let snapshot = queue.test_snapshot().await;
         assert_eq!(
             snapshot.primary_consumer.as_ref(),
-            Some(&primary.consumer_id)
+            Some(&primary.consumer_id),
+            "a live registration is not taken over"
         );
-        assert_eq!(snapshot.consumers.len(), 1);
+        connection
+            .protocol()
+            .call("event_queue_status", &json!({}))
+            .await
+            .unwrap()
+            .expect("status stays reachable while live delivery is down");
+
+        queue
+            .test_mutate_snapshot(|snapshot| {
+                snapshot.consumers[0].expires_at = chrono::Utc::now();
+            })
+            .await;
+        wait_for_state(&connection, "running").await;
+        assert_ne!(
+            queue.test_snapshot().await.primary_consumer,
+            Some(primary.consumer_id)
+        );
+        assert!(!shutdown.is_cancelled());
         running.shutdown().await.unwrap();
-        drop(connection);
+    }
+
+    #[tokio::test]
+    async fn harness_session_starts_without_its_thread_saved_and_saves_it_later() {
+        let dir = TempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let session = CodexSession::prepare(&root, options(root.join("unused.sock")))
+            .await
+            .unwrap();
+        let queue = session.codex_admission();
+        let earlier = CodexThreadId::parse("earlier-thread").unwrap();
+        let controller = queue.binding_controller();
+        controller.bind_live_thread(Some(earlier)).await.unwrap();
+        let earlier_endpoint = queue.test_snapshot().await.endpoint;
+        queue
+            .test_set_persist_failure(Some(crate::codex::PersistFailure::BeforeWrite))
+            .await;
+        let connection = session.connection();
+        let shutdown = CancellationToken::new();
+        let running = session
+            .start_with_thread_environment(
+                crate::config::subscribe_config(),
+                Arc::new(Guard),
+                shutdown.clone(),
+                || None,
+            )
+            .await
+            .expect("an inbox write failure must not stop MCP from starting");
+        wait_for_state(&connection, "retrying").await;
+        let snapshot = queue.test_snapshot().await;
+        assert_ne!(snapshot.endpoint, earlier_endpoint);
+        assert!(
+            snapshot.consumers.is_empty(),
+            "nothing may be delivered to the earlier thread"
+        );
+        let refused = connection
+            .protocol()
+            .call(
+                "bind_codex_session_start",
+                &json!({ "session_id": "other-thread" }),
+            )
+            .await
+            .unwrap()
+            .expect_err("Dione was started for another thread")
+            .to_string();
+        assert!(
+            refused.contains("bound to another Codex session"),
+            "{refused}"
+        );
+
+        queue.test_set_persist_failure(None).await;
+        wait_for_state(&connection, "running").await;
+        let snapshot = queue.test_snapshot().await;
+        assert_ne!(snapshot.endpoint, earlier_endpoint);
+        assert_eq!(snapshot.consumers.len(), 1);
+        assert!(!shutdown.is_cancelled());
+        running.shutdown().await.unwrap();
+    }
+
+    /// Dione restarts without a thread while the inbox can't be saved, and saving
+    /// works again before `bound` binds itself with `tool`.
+    async fn assert_bound_after_a_failed_startup_save(tool: &str, argument: &str, bound: &str) {
+        let dir = TempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let mut options = options(root.join("unused.sock"));
+        options.initial_thread = None;
+        let session = CodexSession::prepare(&root, options).await.unwrap();
+        let queue = session.codex_admission();
+        let earlier = CodexThreadId::parse("earlier-thread").unwrap();
+        let controller = queue.binding_controller();
+        controller.bind_live_thread(Some(earlier)).await.unwrap();
+        queue
+            .test_set_persist_failure(Some(crate::codex::PersistFailure::BeforeWrite))
+            .await;
+        let connection = session.connection();
+        let running = session
+            .start_with_thread_environment(
+                crate::config::subscribe_config(),
+                Arc::new(Guard),
+                CancellationToken::new(),
+                || None,
+            )
+            .await
+            .unwrap();
+        wait_for_state(&connection, "retrying").await;
+
+        queue.test_set_persist_failure(None).await;
+        connection
+            .protocol()
+            .call(tool, &json!({ argument: bound }))
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_state(&connection, "running").await;
+        assert_eq!(
+            queue.test_snapshot().await.endpoint,
+            Some(EndpointId::new(bound).unwrap())
+        );
+        running.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_start_hook_keeps_a_returning_session_bound_after_a_failed_startup_save() {
+        assert_bound_after_a_failed_startup_save(
+            "bind_codex_session_start",
+            "session_id",
+            "earlier-thread",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bind_codex_thread_keeps_a_returning_session_bound_after_a_failed_startup_save() {
+        assert_bound_after_a_failed_startup_save(
+            "bind_codex_thread",
+            "thread_id",
+            "earlier-thread",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_start_hook_is_not_refused_for_an_earlier_process_session() {
+        assert_bound_after_a_failed_startup_save(
+            "bind_codex_session_start",
+            "session_id",
+            "new-thread",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -349,7 +575,7 @@ mod tests {
         let connection = session.connection();
         let running = session
             .start_with_thread_environment(
-                &DeliveryConfig::default(),
+                crate::config::subscribe_config(),
                 Arc::new(Guard),
                 CancellationToken::new(),
                 || None,
@@ -404,7 +630,7 @@ mod tests {
         .unwrap();
         let error = match session
             .start_with_thread_environment(
-                &DeliveryConfig::default(),
+                crate::config::subscribe_config(),
                 Arc::new(Guard),
                 CancellationToken::new(),
                 || Some("\n".into()),
@@ -560,7 +786,7 @@ mod tests {
             let running = timeout(
                 Duration::from_secs(5),
                 session.start_with_thread_environment(
-                    &DeliveryConfig::default(),
+                    crate::config::subscribe_config(),
                     Arc::new(Guard),
                     CancellationToken::new(),
                     || None,

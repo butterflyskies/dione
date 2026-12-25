@@ -35,15 +35,17 @@ async fn cancelled_admission_finishes_owned_write_and_wakes_consumer() {
     notified.as_mut().enable();
     let (reached, release) = queue.pause_owned_completion_for_test(false);
     let producer = queue.clone();
-    let admission = tokio::spawn(async move {
+    let mut admission = tokio::spawn(async move {
         producer
             .enqueue(json!({"literal": "retained after cancellation"}))
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), reached)
-        .await
-        .unwrap()
-        .unwrap();
+    // The gate follows a durable write, so no deadline fits every disk. The
+    // test runner bounds a gate that is never reached (.config/nextest.toml).
+    tokio::select! {
+        gate = reached => gate.unwrap(),
+        ended = &mut admission => panic!("admission ended before its gate: {ended:?}"),
+    }
     admission.abort();
     assert!(admission.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(2), notified)

@@ -14,6 +14,9 @@
 //! - **Expiry is time-based, not sweep-based**: [`HoldQueue::reserve`] checks
 //!   the deadline itself, so an entry past its TTL is dead even if the
 //!   background sweep has not run yet.
+//! - **An interrupted delivery is final**: a delivery that panics or is
+//!   cancelled may have posted part of the message, so its entry can never be
+//!   reserved again. The next sweep, eviction, or drain removes it.
 //!
 //! Time is passed in explicitly (`now: Instant`) so every invariant is
 //! testable without sleeping — the same convention as `rate_limiter`.
@@ -25,6 +28,7 @@ use std::{
     collections::HashMap,
     fmt,
     hash::{BuildHasher, Hasher, RandomState},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -93,14 +97,22 @@ pub struct Held<T> {
     pub bounced_instant: Instant,
     /// Monotonic expiry deadline (`bounced_instant + ttl`).
     deadline: Instant,
-    /// True while a delivery attempt for this entry is in flight — the queue
-    /// lock is released across the Discord send, so a reserved entry must be
-    /// invisible to sweep/drain/evict (it cannot be resolved out from under
-    /// its in-flight send) and to a second concurrent claim (which sees it as
+    /// Set while a delivery attempt owns this entry — the queue lock is
+    /// released across the Discord send, so a reserved entry must be invisible
+    /// to sweep/drain/evict (it cannot be resolved out from under its
+    /// in-flight send) and to a second concurrent claim (which sees it as
     /// unavailable). Set under the lock by [`HoldQueue::reserve`]; cleared by
     /// [`HoldQueue::settle`] (success) or [`HoldQueue::release_reservation`] /
     /// [`HoldQueue::record_partial`] (failure).
-    in_flight: bool,
+    ///
+    /// The snapshot that `reserve` returns shares the `Arc`. If the stored
+    /// entry holds the only one, the attempt was dropped before it reported,
+    /// by a panic or a cancellation, and what it posted is unknown. A Slack
+    /// send may even still be running then: the bridge posts from its own
+    /// task, which outlives a cancelled caller. The entry stays refused, so
+    /// nothing posts twice, but its journal row can say expired for a message
+    /// that posted.
+    delivery: Option<Arc<()>>,
     /// Chunks already posted to Discord in a prior partial delivery. A retry
     /// resumes from `payload` (the undelivered remainder) so no chunk is sent
     /// twice; these IDs are folded into the final released set.
@@ -129,6 +141,17 @@ impl<T> Held<T> {
     /// Whether the entry's deadline has passed.
     pub fn is_expired(&self, now: Instant) -> bool {
         now >= self.deadline
+    }
+
+    fn is_in_flight(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(|delivery| Arc::strong_count(delivery) > 1)
+    }
+
+    /// Whether a delivery attempt stopped without reporting what it posted.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.delivery.is_some() && !self.is_in_flight()
     }
 }
 
@@ -189,7 +212,7 @@ impl<T> HoldQueue<T> {
                     .checked_add(ttl)
                     .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 60 * 60)))
                     .unwrap_or(now),
-                in_flight: false,
+                delivery: None,
                 sent_ids: Vec::new(),
                 original_message: None,
                 withdrawn_original: None,
@@ -198,25 +221,50 @@ impl<T> HoldQueue<T> {
         handle
     }
 
+    /// Settle `old` and park `payload` under a new handle chained to it. The
+    /// parts `old` already posted stay on record, so a later failure still
+    /// counts them.
+    pub fn hold_again(
+        &mut self,
+        old: &HoldHandle,
+        payload: T,
+        reason: RejectReason,
+        ttl: Duration,
+        now: Instant,
+    ) -> HoldHandle {
+        let sent_ids = self
+            .settle(old)
+            .map(|entry| entry.sent_ids)
+            .unwrap_or_default();
+        let handle = self.hold(payload, reason, Some(old.clone()), ttl, now);
+        if let Some(entry) = self.entries.get_mut(&handle) {
+            entry.sent_ids = sent_ids;
+        }
+        handle
+    }
+
     /// Reserve a live entry for an in-flight delivery: hand back a snapshot
-    /// and mark the stored entry `in_flight` so the queue lock can be released
+    /// and mark the stored entry in flight so the queue lock can be released
     /// across the (slow) Discord send without the entry being swept, drained,
     /// evicted, or claimed by a second concurrent caller. The reservation is
     /// resolved by [`settle`](Self::settle) on success or
     /// [`release_reservation`](Self::release_reservation) /
-    /// [`record_partial`](Self::record_partial) on failure.
+    /// [`record_partial`](Self::record_partial) on failure. The caller keeps
+    /// the snapshot until then: dropping it first reports the attempt as
+    /// interrupted.
     ///
-    /// A handle already in flight reports [`ClaimError::Unknown`] — the second
-    /// caller loses exactly as it would against a settled handle. Expiry is
-    /// still enforced at reserve time for entries not in flight.
+    /// A handle already in flight or interrupted reports
+    /// [`ClaimError::Unknown`] — the second caller loses exactly as it would
+    /// against a settled handle. Expiry is still enforced at reserve time for
+    /// every other entry.
     pub fn reserve(&mut self, handle: &HoldHandle, now: Instant) -> Result<Held<T>, ClaimError<T>>
     where
         T: Clone,
     {
         match self.entries.get_mut(handle) {
             None => Err(ClaimError::Unknown),
-            // Busy: a delivery is already in flight for this handle.
-            Some(entry) if entry.in_flight => Err(ClaimError::Unknown),
+            // Busy, or interrupted after it may have posted something.
+            Some(entry) if entry.delivery.is_some() => Err(ClaimError::Unknown),
             Some(entry) if entry.is_expired(now) => {
                 let entry = self
                     .entries
@@ -225,7 +273,7 @@ impl<T> HoldQueue<T> {
                 Err(ClaimError::Expired(Box::new(entry)))
             }
             Some(entry) => {
-                entry.in_flight = true;
+                entry.delivery = Some(Arc::new(()));
                 Ok(entry.clone())
             }
         }
@@ -237,7 +285,7 @@ impl<T> HoldQueue<T> {
     /// resume from.
     pub fn release_reservation(&mut self, handle: &HoldHandle) {
         if let Some(entry) = self.entries.get_mut(handle) {
-            entry.in_flight = false;
+            entry.delivery = None;
         }
     }
 
@@ -259,7 +307,7 @@ impl<T> HoldQueue<T> {
             }
             entry.sent_ids.extend(newly_sent);
             entry.payload = remainder;
-            entry.in_flight = false;
+            entry.delivery = None;
         }
     }
 
@@ -274,10 +322,10 @@ impl<T> HoldQueue<T> {
     /// chain link, and deadline. Returns `false` when the handle is not
     /// live.
     ///
-    /// Used by the rephrase path when a judged replacement fails to deliver:
-    /// the entry must hold the replacement so a retry operates on the text
-    /// the construct consented to and can never silently revert to the
-    /// original.
+    /// Used by the rephrase path before a judged replacement is sent: the
+    /// entry must hold the replacement so that, if the send fails, a retry
+    /// operates on the text the construct consented to and can never silently
+    /// revert to the original.
     pub fn update_payload(&mut self, handle: &HoldHandle, payload: T) -> bool {
         match self.entries.get_mut(handle) {
             Some(entry) => {
@@ -309,17 +357,18 @@ impl<T> HoldQueue<T> {
         }
     }
 
-    /// Remove and return the entry closest to expiry, or `None` when no
-    /// evictable entry exists. In-flight entries are skipped — an entry mid
+    /// Remove and return an interrupted entry, or else the one closest to
+    /// expiry, or `None` when no evictable entry exists. In-flight entries are skipped — an entry mid
     /// delivery is owned by its send and must not be evicted from under it.
-    /// Capacity enforcement uses this: the entry nearest its deadline is the
-    /// one whose eviction forfeits the least remaining decision window.
+    /// Capacity enforcement uses this: an interrupted entry can't be used any
+    /// more, and the entry nearest its deadline is the one whose eviction
+    /// forfeits the least remaining decision window.
     pub fn evict_next_expiring(&mut self) -> Option<(HoldHandle, Held<T>)> {
         let handle = self
             .entries
             .iter()
-            .filter(|(_, e)| !e.in_flight)
-            .min_by_key(|(_, e)| e.deadline)
+            .filter(|(_, e)| !e.is_in_flight())
+            .min_by_key(|(_, e)| (!e.is_interrupted(), e.deadline))
             .map(|(h, _)| h.clone())?;
         let entry = self
             .entries
@@ -328,14 +377,14 @@ impl<T> HoldQueue<T> {
         Some((handle, entry))
     }
 
-    /// Remove and return every entry past its deadline. In-flight entries are
-    /// left in place: they are owned by their delivery, which settles or
-    /// releases the reservation itself.
+    /// Remove and return every entry past its deadline, and every interrupted
+    /// one. In-flight entries are left in place: they are owned by their
+    /// delivery, which settles or releases the reservation itself.
     pub fn sweep_expired(&mut self, now: Instant) -> Vec<(HoldHandle, Held<T>)> {
         let expired: Vec<HoldHandle> = self
             .entries
             .iter()
-            .filter(|(_, e)| !e.in_flight && e.is_expired(now))
+            .filter(|(_, e)| e.is_interrupted() || (!e.is_in_flight() && e.is_expired(now)))
             .map(|(h, _)| h.clone())
             .collect();
         expired
@@ -353,7 +402,7 @@ impl<T> HoldQueue<T> {
         let handles: Vec<HoldHandle> = self
             .entries
             .iter()
-            .filter(|(_, e)| !e.in_flight)
+            .filter(|(_, e)| !e.is_in_flight())
             .map(|(h, _)| h.clone())
             .collect();
         handles
@@ -503,6 +552,19 @@ mod tests {
 
         let mut empty: HoldQueue<String> = HoldQueue::new();
         assert!(empty.evict_next_expiring().is_none());
+    }
+
+    /// #1136: a dead entry goes before a usable one with an earlier deadline.
+    #[test]
+    fn evict_next_expiring_takes_an_interrupted_entry_first() {
+        let mut q: HoldQueue<String> = HoldQueue::new();
+        let now = Instant::now();
+        let usable = q.hold("usable".into(), reason(), None, Duration::from_secs(5), now);
+        let dead = q.hold("dead".into(), reason(), None, TTL, now);
+        drop(q.reserve(&dead, now).unwrap());
+
+        assert_eq!(q.evict_next_expiring().unwrap().0, dead);
+        assert_eq!(q.evict_next_expiring().unwrap().0, usable);
     }
 
     #[test]

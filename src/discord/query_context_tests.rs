@@ -53,6 +53,10 @@ struct Fixture {
     requests: Arc<Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
+    /// Held for the test's whole run: `new` publishes the process-wide
+    /// configuration, and a parallel test publishing its own would change
+    /// which channels this one may read.
+    _configuration: crate::config::ConfigCacheGuard,
 }
 
 impl Drop for Fixture {
@@ -63,6 +67,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(responses: Vec<(u16, String)>, slot: &str) -> Self {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -97,6 +102,9 @@ impl Fixture {
         .unwrap();
         let (_, error) = crate::config::reload_config(&state_dir).await;
         assert!(error.is_none(), "{error:?}");
+        // Refusing the revoked channel must not need a lookup of its own.
+        let state = crate::state::new_state();
+        state.write().await.record_thread_parent(100, None);
         let services = Arc::new(ReplyServices::new(
             Arc::new(
                 serenity::http::HttpBuilder::new("fake")
@@ -104,7 +112,7 @@ impl Fixture {
                     .ratelimiter_disabled(true)
                     .build(),
             ),
-            crate::state::new_state(),
+            state,
             state_dir.clone(),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
@@ -125,6 +133,7 @@ impl Fixture {
             requests,
             server,
             _directory: directory,
+            _configuration,
         }
     }
 
@@ -157,6 +166,65 @@ async fn context_exact_registered_read_matches_frozen_metadata_contract() {
     assert_eq!(
         *fixture.requests.lock().unwrap(),
         ["GET /api/v10/channels/100/messages/1002 HTTP/1.1"]
+    );
+}
+
+/// TC-03: v2 reads report Discord embeds as known, listing the shown ones.
+#[tokio::test]
+async fn context_reads_report_shown_embeds_as_known() {
+    let mut raw = message();
+    raw["content"] = json!("");
+    raw["embeds"] = json!([
+        {"type":"rich","title":"[FIRING:1] NodeDiskPressure warning",
+            "fields":[{"name":"severity","value":"warning"}],"footer":{"text":"alertmanager"}},
+        {"type":"link","title":"Hidden unfurl"},
+    ]);
+    let fixture = Fixture::new(
+        vec![(200, raw.to_string()), (200, json!([raw]).to_string())],
+        "primary",
+    )
+    .await;
+    let expected = json!({"status":"known","value":[{"title":"[FIRING:1] NodeDiskPressure warning",
+        "fields":[{"name":"severity","value":"warning"}],"footer":"alertmanager"}]});
+    let exact = fixture
+        .call(
+            "get_message",
+            &json!({"channel_id":"100","message_id":"1002","response_version":2}),
+        )
+        .await;
+    assert_eq!(exact["message"]["embeds"], expected);
+    assert!(exact["message"].get("embeds_truncated").is_none());
+    let page = fixture
+        .call(
+            "fetch_messages",
+            &json!({"channel_id":"100","response_version":2}),
+        )
+        .await;
+    assert_eq!(page["messages"][0]["embeds"], expected);
+    assert!(!page.to_string().contains("Hidden"));
+}
+
+/// R-05: v2 reads mark cut embed text next to the capped list.
+#[tokio::test]
+async fn context_reads_mark_cut_embed_text() {
+    let mut raw = message();
+    raw["embeds"] = json!([{"type":"rich","title":"é".repeat(257)}]);
+    let fixture = Fixture::new(vec![(200, raw.to_string())], "primary").await;
+    let exact = fixture
+        .call(
+            "get_message",
+            &json!({"channel_id":"100","message_id":"1002","response_version":2}),
+        )
+        .await;
+    assert_eq!(
+        exact["message"]["embeds"],
+        json!({"status":"known","value":[{"title":"é".repeat(256)}]})
+    );
+    assert_eq!(exact["message"]["embeds_truncated"], json!(true));
+    // Embed cuts are reported beside the list, not as a content truncation.
+    assert_eq!(
+        exact["message"]["observation"]["local_truncation"],
+        json!("none")
     );
 }
 
@@ -196,7 +264,7 @@ fn context_discovery_versions_only_the_two_read_tools() {
         .iter()
         .map(|tool| json!(tool.definition()))
         .collect();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     for definition in tools {
         let version = &definition["inputSchema"]["properties"]["response_version"];
         if matches!(

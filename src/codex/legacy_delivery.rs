@@ -207,6 +207,9 @@ fn validate_message(
     if let Some(parent) = message.thread_parent() {
         validate_conversation(parent, scope)?;
     }
+    if let Some(starter) = message.thread_starter() {
+        validate_source(starter, scope)?;
+    }
     if let Some(target) = message.reply().target() {
         validate_source(target, scope)?;
         if target.conversation() != message.source().conversation() {

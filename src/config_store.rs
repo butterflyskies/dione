@@ -1,8 +1,18 @@
+use crate::config::ConfigParseError;
 use camino::Utf8Path;
 use serde_json::{Value, json};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Whether a `[[channels]]` entry is for the channel `id`, comparing numbers as
+/// the gate does.
+fn names_channel(entry: &Table, id: &str) -> bool {
+    entry.get("id").and_then(Item::as_str).is_some_and(|row| {
+        row == id
+            || matches!((row.parse::<u64>(), id.parse::<u64>()), (Ok(row), Ok(id)) if row == id)
+    })
+}
 
 /// Format-preserving editor over the on-disk `config.toml` document.
 ///
@@ -16,6 +26,13 @@ pub struct ConfigStore {
     doc: DocumentMut,
 }
 
+/// Parses TOML for editing. As in [`crate::config::Config::parse`], the parser's
+/// own error, which quotes the source line, goes no further.
+fn parse_document(text: &str) -> Result<DocumentMut, ConfigParseError> {
+    text.parse::<DocumentMut>()
+        .map_err(|e| ConfigParseError::new(text, e.span(), e.message(), "syntax error"))
+}
+
 impl ConfigStore {
     pub(crate) fn load_blocking(state_dir: &Utf8Path) -> Result<Self, BoxError> {
         let config_path = crate::config::config_path(state_dir);
@@ -25,7 +42,7 @@ impl ConfigStore {
             Err(error) => return Err(error.into()),
         };
         Ok(Self {
-            doc: contents.parse()?,
+            doc: parse_document(&contents)?,
         })
     }
 
@@ -40,7 +57,7 @@ impl ConfigStore {
         attention: &crate::attention::config::AttentionConfig,
     ) -> Result<(), BoxError> {
         attention.validate().map_err(std::io::Error::other)?;
-        let table: DocumentMut = toml::to_string(attention)?.parse()?;
+        let table = parse_document(&toml::to_string(attention)?)?;
         self.doc["attention"] = Item::Table(table.as_table().clone());
         Ok(())
     }
@@ -59,6 +76,7 @@ impl ConfigStore {
                     "id": ch.id,
                     "require_mention": ch.require_mention,
                     "allow_from": ch.allow_from,
+                    "mention_exempt": ch.mention_exempt,
                 })
             })
             .collect();
@@ -83,13 +101,23 @@ impl ConfigStore {
     // ── Channel operations ───────────────────────────────────────────────────
 
     pub fn find_channel(&self, id: &str) -> Option<usize> {
+        self.channel_entries(id).first().copied()
+    }
+
+    /// Every entry for the channel `id`, in file order. A file edited by hand can
+    /// hold several, and the gate enforces the last.
+    fn channel_entries(&self, id: &str) -> Vec<usize> {
         self.doc
             .get("channels")
             .and_then(Item::as_array_of_tables)
-            .and_then(|aot| {
+            .map(|aot| {
                 aot.iter()
-                    .position(|t| t.get("id").and_then(Item::as_str) == Some(id))
+                    .enumerate()
+                    .filter(|(_, table)| names_channel(table, id))
+                    .map(|(index, _)| index)
+                    .collect()
             })
+            .unwrap_or_default()
     }
 
     pub fn ensure_channels(&mut self) {
@@ -110,8 +138,9 @@ impl ConfigStore {
         id: &str,
         require_mention: bool,
         allow_from: Vec<String>,
+        mention_exempt: Vec<String>,
     ) -> Result<(), BoxError> {
-        if self.find_channel(id).is_some() {
+        if !self.channel_entries(id).is_empty() {
             return Err(format!("channel {id} already exists in config").into());
         }
         let mut entry = Table::new();
@@ -119,16 +148,24 @@ impl ConfigStore {
         entry.insert("require_mention", value(require_mention));
         let af_arr: Array = allow_from.into_iter().collect();
         entry.insert("allow_from", Item::Value(toml_edit::Value::Array(af_arr)));
+        if !mention_exempt.is_empty() {
+            let exempt: Array = mention_exempt.into_iter().collect();
+            entry.insert("mention_exempt", value(exempt));
+        }
         self.ensure_channels();
         self.channels_mut()?.push(entry);
         Ok(())
     }
 
     pub fn remove_channel_entry(&mut self, id: &str) -> Result<(), BoxError> {
-        let idx = self
-            .find_channel(id)
-            .ok_or_else(|| format!("channel {id} not found in config"))?;
-        self.channels_mut()?.remove(idx);
+        let entries = self.channel_entries(id);
+        if entries.is_empty() {
+            return Err(format!("channel {id} not found in config").into());
+        }
+        let channels = self.channels_mut()?;
+        for index in entries.into_iter().rev() {
+            channels.remove(index);
+        }
         Ok(())
     }
 
@@ -137,22 +174,27 @@ impl ConfigStore {
         id: &str,
         require_mention: Option<bool>,
         allow_from: Option<Vec<String>>,
+        mention_exempt: Option<Vec<String>>,
     ) -> Result<(), BoxError> {
-        let entry = self
-            .channels_mut()
-            .ok()
-            .and_then(|aot| {
-                aot.iter_mut()
-                    .find(|t| t.get("id").and_then(Item::as_str) == Some(id))
-            })
-            .ok_or_else(|| format!("channel {id} not found in config"))?;
-
-        if let Some(rm) = require_mention {
-            entry.insert("require_mention", value(rm));
+        if self.channel_entries(id).is_empty() {
+            return Err(format!("channel {id} not found in config").into());
         }
-        if let Some(af) = allow_from {
-            let af_arr: Array = af.into_iter().collect();
-            entry.insert("allow_from", Item::Value(toml_edit::Value::Array(af_arr)));
+        // Every entry for the channel, so that the enforced one changes too.
+        for entry in self.channels_mut()?.iter_mut() {
+            if !names_channel(entry, id) {
+                continue;
+            }
+            if let Some(rm) = require_mention {
+                entry.insert("require_mention", value(rm));
+            }
+            if let Some(af) = &allow_from {
+                let af_arr: Array = af.iter().cloned().collect();
+                entry.insert("allow_from", Item::Value(toml_edit::Value::Array(af_arr)));
+            }
+            if let Some(exempt) = &mention_exempt {
+                let exempt: Array = exempt.iter().cloned().collect();
+                entry.insert("mention_exempt", value(exempt));
+            }
         }
         Ok(())
     }
@@ -181,6 +223,44 @@ impl ConfigStore {
     pub fn set_dm_policy(&mut self, policy: &str) {
         self.ensure_access();
         self.doc["access"]["dm_policy"] = value(policy);
+    }
+
+    /// Writes the named `[delivery]` settings and leaves the rest of the
+    /// file, comments included, as it was.
+    pub fn set_delivery(
+        &mut self,
+        reply_to_mode: Option<&str>,
+        text_chunk_limit: Option<i64>,
+        chunk_mode: Option<&str>,
+    ) -> Result<(), BoxError> {
+        let delivery = self
+            .doc
+            .entry("delivery")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or("delivery is not a table")?;
+        let settings = [
+            ("reply_to_mode", reply_to_mode.map(toml_edit::Value::from)),
+            (
+                "text_chunk_limit",
+                text_chunk_limit.map(toml_edit::Value::from),
+            ),
+            ("chunk_mode", chunk_mode.map(toml_edit::Value::from)),
+        ];
+        for (key, new) in settings {
+            let Some(mut new) = new else { continue };
+            match delivery.get_mut(key).and_then(Item::as_value_mut) {
+                Some(old) => {
+                    // A comment at the end of the line belongs to the value.
+                    *new.decor_mut() = old.decor().clone();
+                    *old = new;
+                }
+                None => {
+                    delivery.insert(key, Item::Value(new));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn add_to_allow_from(&mut self, user_id: &str) -> Result<(), BoxError> {

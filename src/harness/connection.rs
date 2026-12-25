@@ -1,5 +1,5 @@
 //! A complete harness connection: one adapter and its shared MCP output.
-use super::{ProtocolOutput, output::ProtocolOutputError};
+use super::{LiveDelivery, ProtocolOutput, output::ProtocolOutputError};
 use crate::{
     core::{MessageRef, delivery::Delivery},
     mcp::harness_wire::HarnessProtocol,
@@ -21,6 +21,8 @@ pub enum AttentionPolicy {
 pub struct HarnessConnection {
     protocol: Arc<dyn HarnessProtocol>,
     output: ProtocolOutput,
+    /// Absent when this harness has no delivery worker.
+    live_delivery: Option<LiveDelivery>,
 }
 impl HarnessConnection {
     pub(crate) fn from_adapter(
@@ -30,7 +32,16 @@ impl HarnessConnection {
         Self {
             protocol: Arc::new(adapter),
             output,
+            live_delivery: None,
         }
+    }
+    /// Reports the state of the worker behind this connection.
+    pub(crate) fn with_live_delivery(mut self, live: LiveDelivery) -> Self {
+        self.live_delivery = Some(live);
+        self
+    }
+    pub(crate) fn live_delivery(&self) -> Option<&LiveDelivery> {
+        self.live_delivery.as_ref()
     }
     /// Returns the attention policy required by this connection.
     pub fn attention_policy(&self) -> AttentionPolicy {

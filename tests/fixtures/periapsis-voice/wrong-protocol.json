@@ -1,0 +1,11 @@
+{
+  "about": "A bridge with another protocol version is refused.",
+  "endpoint_only": true,
+  "token": "right",
+  "spoken": [],
+  "steps": [
+    {"by": "bridge", "sends": {"type": "hello", "protocol": 2, "body": "test-body"}},
+    {"by": "endpoint", "sends": {"type": "error", "code": "unsupported_protocol"}},
+    {"by": "endpoint", "does": "closes"}
+  ]
+}

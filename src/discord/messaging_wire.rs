@@ -3,13 +3,15 @@ use crate::{
     contradictionary::AutoRewrite,
     discord::messaging::{
         DeliveryReceipt, DmDeliveryRoute, DmOutcome, MessagingError, MessagingErrorKind,
-        ReplyOutcome, Report, TargetError,
+        QueuedRefusal, ReplyOutcome, Report, TargetError,
     },
     evidence::SentexRole,
     no_rly::{
         consent::{BounceTicket, RejectedHandle, Released, Rephrased},
         queue::HoldHandle,
-        wire::{add_partial_receipt, delivered_json, rejected_handle_json},
+        wire::{
+            add_partial_receipt, delivered_json, mark_delivery_ambiguous, rejected_handle_json,
+        },
     },
 };
 use serde_json::{Value, json};
@@ -51,7 +53,7 @@ pub(crate) fn hook_halted_json(reason: &str, feedback: &[String]) -> Value {
 }
 
 fn receipt(delivery: DeliveryReceipt) -> Value {
-    let mut value = json!({"ok": true, "message_ids": delivery.message_ids.iter().map(|id| id.get()).collect::<Vec<_>>()});
+    let mut value = json!({"ok": true, "message_ids": delivery.message_ids.iter().map(ToString::to_string).collect::<Vec<_>>()});
     for (role, key) in [
         (SentexRole::Claim, "claim_locators"),
         (SentexRole::Citation, "citation_locators"),
@@ -70,17 +72,27 @@ fn receipt(delivery: DeliveryReceipt) -> Value {
 }
 
 pub(crate) fn error(error: MessagingError) -> Value {
+    let ambiguous = matches!(
+        &error.kind,
+        MessagingErrorKind::Delivery(cause) if cause.may_have_posted()
+    );
     let mut value = match error.kind {
         MessagingErrorKind::Target(target) => target_error(target),
         MessagingErrorKind::Handle(handle) => rejected_handle_json(handle),
         MessagingErrorKind::HookHalted { reason, feedback } => hook_halted_json(&reason, &feedback),
         cause @ (MessagingErrorKind::OutboundDenied(_)
+        | MessagingErrorKind::OutboundLookup { .. }
         | MessagingErrorKind::Pipeline(_)
         | MessagingErrorKind::PipelineTask(_)
         | MessagingErrorKind::HooksNotRegistered
         | MessagingErrorKind::RedirectUnsupported(_)
+        | MessagingErrorKind::ForumLookup { .. }
+        | MessagingErrorKind::NotForum(_)
+        | MessagingErrorKind::UnknownForumTag { .. }
+        | MessagingErrorKind::TooManyForumTags(_)
         | MessagingErrorKind::CaptionlessHookOverrides
         | MessagingErrorKind::RawSentexLocators
+        | MessagingErrorKind::LiteralNewline
         | MessagingErrorKind::SentexInsideQuoteOrFence
         | MessagingErrorKind::SentexRequiresSingleMessage
         | MessagingErrorKind::SentexCannotBeHeld
@@ -100,8 +112,12 @@ pub(crate) fn error(error: MessagingError) -> Value {
         | MessagingErrorKind::NoAttachments
         | MessagingErrorKind::RelativeFilePath
         | MessagingErrorKind::FileNotPermitted
-        | MessagingErrorKind::ZeroEmojiId(_)) => json!({"error": cause.to_string()}),
+        | MessagingErrorKind::ZeroEmojiId(_)
+        | MessagingErrorKind::InvalidEmoji(_)) => json!({"error": cause.to_string()}),
     };
+    if ambiguous {
+        mark_delivery_ambiguous(&mut value);
+    }
     add_auto_rewrite_lines(&mut value, &error.auto_rewrites);
     value
 }
@@ -114,6 +130,13 @@ pub(crate) fn target_error(error: TargetError) -> Value {
         TargetError::CanonicalMismatch => "canonical_mismatch",
         TargetError::GuildLookup(_) | TargetError::MessageLookup(_) => "canonical_lookup_failed",
         TargetError::NotFound { .. } => "target_not_found",
+        TargetError::Queued { refusal, .. } => match refusal {
+            QueuedRefusal::Deleted => "queued_message_deleted",
+            QueuedRefusal::Changed => "queued_message_changed",
+            QueuedRefusal::NotAllowed => "queued_message_not_allowed",
+            QueuedRefusal::Unverifiable => "queued_message_unverifiable",
+        },
+        TargetError::Deleted { .. } => "target_deleted",
         TargetError::ChannelMismatch {
             message,
             admitted,
@@ -140,6 +163,9 @@ pub(crate) fn reply(result: Result<Report<ReplyOutcome>, MessagingError>) -> Val
                 ReplyOutcome::PartiallyDelivered(partial) => {
                     let mut value = json!({"error": partial.cause.to_string()});
                     add_partial_receipt(&mut value, &partial.sent);
+                    if partial.cause.may_have_posted() {
+                        mark_delivery_ambiguous(&mut value);
+                    }
                     value
                 }
             };
@@ -148,6 +174,22 @@ pub(crate) fn reply(result: Result<Report<ReplyOutcome>, MessagingError>) -> Val
         }
         Err(cause) => error(cause),
     }
+}
+
+/// A forum post's thread has the same ID as its first message.
+pub(crate) fn forum_post(result: Result<Report<ReplyOutcome>, MessagingError>) -> Value {
+    let thread = match &result {
+        Ok(Report {
+            outcome: ReplyOutcome::Delivered(delivery),
+            ..
+        }) => delivery.message_ids.first().map(ToString::to_string),
+        _ => None,
+    };
+    let mut value = reply(result);
+    if let Some(thread) = thread {
+        value["thread_id"] = json!(thread);
+    }
+    value
 }
 
 pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
@@ -168,6 +210,9 @@ pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
                 DmOutcome::PartiallyDelivered(partial) => {
                     let mut value = json!({"error": partial.cause.to_string()});
                     add_partial_receipt(&mut value, &partial.sent);
+                    if partial.cause.may_have_posted() {
+                        mark_delivery_ambiguous(&mut value);
+                    }
                     value
                 }
             };
@@ -298,15 +343,15 @@ mod tests {
         );
     }
     #[test]
-    fn delivery_ids_are_numeric_and_dm_route_is_success_only() {
+    fn delivery_ids_are_strings_and_dm_route_is_success_only() {
         for (route, expected) in [
             (
                 DmDeliveryRoute::Direct(serenity::model::id::ChannelId::new(42)),
-                json!({"ok":true,"message_ids":[101],"channel_id":"42"}),
+                json!({"ok":true,"message_ids":["101"],"channel_id":"42"}),
             ),
             (
                 DmDeliveryRoute::Redirected,
-                json!({"ok":true,"message_ids":[101]}),
+                json!({"ok":true,"message_ids":["101"]}),
             ),
         ] {
             let result = Ok(Report {
@@ -333,8 +378,36 @@ mod tests {
                 outcome: DmOutcome::PartiallyDelivered(partial),
                 auto_rewrites: vec![]
             })),
-            json!({"error":"failed to send chunk 1: connection lost","partially_delivered":true,"message_ids":[101]})
+            json!({"error":"failed to send chunk 1: connection lost","partially_delivered":true,"message_ids":["101"]})
         );
+    }
+
+    /// A held message whose release may have posted says so, so the construct
+    /// does not release the still-live handle into a second copy.
+    #[test]
+    fn failed_release_that_may_have_posted_says_so() {
+        let undecodable = serde_json::from_str::<Value>("not json").unwrap_err();
+        let value = release(
+            &HoldHandle::new("nr-test-1"),
+            Err(RejectedHandle::SendFailed {
+                handle: HoldHandle::new("nr-test-1"),
+                error: crate::no_rly::delivery::DeliveryCause::ChunkSend {
+                    index: 0,
+                    source: serenity::Error::Json(undecodable).into(),
+                },
+                progress: crate::no_rly::delivery::DeliveryProgress::None,
+                expires_in: std::time::Duration::from_secs(30),
+            }),
+        );
+        assert_eq!(value["delivery_ambiguous"], true, "{value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap()
+                .ends_with("; delivery ambiguous; reconcile before resending"),
+            "{value}"
+        );
+        assert_eq!(value["handle_still_live"], "nr-test-1");
     }
 
     #[test]
@@ -352,7 +425,7 @@ mod tests {
         };
         assert_eq!(
             rejected_handle_json(failure),
-            json!({"error":"send failed: failed to send chunk 1: connection lost (handle nr-test-1 still live for 30s)","handle_still_live":"nr-test-1","expires_in_secs":30,"partially_delivered":true,"message_ids":[101]})
+            json!({"error":"send failed: failed to send chunk 1: connection lost (handle nr-test-1 still live for 30s)","handle_still_live":"nr-test-1","expires_in_secs":30,"partially_delivered":true,"message_ids":["101"]})
         );
     }
 
@@ -373,7 +446,7 @@ mod tests {
                     replacement: "possible".into(),
                 }],
             })),
-            json!({"error":"failed to send chunk 2: connection lost","partially_delivered":true,"message_ids":[18_446_744_073_709_551_615_u64,101],"auto_rewrites":["auto: easy → possible"]})
+            json!({"error":"failed to send chunk 2: connection lost","partially_delivered":true,"message_ids":["18446744073709551615","101"],"auto_rewrites":["auto: easy → possible"]})
         );
     }
 
@@ -404,7 +477,7 @@ mod tests {
                     release(&handle, Err(failure))
                 };
                 let expected = if partial {
-                    json!({"error":"send failed: failed to send chunk 2: connection lost (handle nr-test-2 still live for 30s)","handle_still_live":"nr-test-2","expires_in_secs":30,"partially_delivered":true,"message_ids":[103,101]})
+                    json!({"error":"send failed: failed to send chunk 2: connection lost (handle nr-test-2 still live for 30s)","handle_still_live":"nr-test-2","expires_in_secs":30,"partially_delivered":true,"message_ids":["103","101"]})
                 } else {
                     json!({"error":"send failed: failed to send chunk 2: connection lost (handle nr-test-2 still live for 30s)","handle_still_live":"nr-test-2","expires_in_secs":30})
                 };
@@ -423,7 +496,7 @@ mod tests {
                 }),
                 auto_rewrites: vec![],
             })),
-            json!({"ok":true,"message_ids":[101]})
+            json!({"ok":true,"message_ids":["101"]})
         );
         assert_eq!(
             reply(Err(MessagingErrorKind::OutboundDenied(
@@ -431,6 +504,14 @@ mod tests {
             )
             .into())),
             json!({"error":"channel 42 is not a permitted outbound target"})
+        );
+        assert_eq!(
+            reply(Err(MessagingErrorKind::OutboundLookup {
+                channel: serenity::model::id::ChannelId::new(42),
+                source: Box::new(serenity::Error::Other("fixture failure")),
+            }
+            .into())),
+            json!({"error":"could not look up channel 42 at Discord, so it stays refused: fixture failure"})
         );
         assert_eq!(
             reply(Ok(Report {

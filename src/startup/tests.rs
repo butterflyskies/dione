@@ -1,13 +1,20 @@
 use super::{
     EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, StartupErrorKind, StopTrigger,
-    await_stop, drain_shutdown, prepare_periapsis, prepare_slack, prepare_teams, stop_outcome,
-    validate_teams_control,
+    await_stop, drain_shutdown, end_session, load_plugins, prepare_slack, prepare_teams,
+    stop_outcome, validate_teams_control,
 };
 use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
     HarnessSessionErrorKind,
 };
-use crate::mcp::server::StdioEnd;
+use crate::{
+    mcp::server::StdioEnd,
+    no_rly::{ConsentGate, RejectReason, consent::ReplyRequest},
+    plugins::contain::{
+        self,
+        test_support::{idle, looping, no_environment, plugin},
+    },
+};
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
 use secrecy::SecretString;
@@ -65,6 +72,18 @@ async fn an_ingress_that_panicked_does_not_count_as_live() {
     assert!(panicked.is_panic());
     assert!(!process.is_cancelled());
     ingresses.spawn("Teams", failed_ingress()).await.unwrap();
+    assert!(process.is_cancelled());
+}
+
+#[tokio::test]
+async fn the_last_live_platform_ingress_panicking_stops_the_process() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(1, process.clone());
+    let panicked = ingresses
+        .spawn("Periapsis", panicking_ingress())
+        .await
+        .unwrap_err();
+    assert!(panicked.is_panic());
     assert!(process.is_cancelled());
 }
 
@@ -143,7 +162,7 @@ async fn assert_shutdown_drains(fail: bool) {
     let mut drain = tokio::spawn(drain_shutdown(
         Some(teams),
         None,
-        None,
+        Vec::new(),
         Some(resident),
         mcp,
         replies,
@@ -180,6 +199,37 @@ async fn assert_shutdown_drains(fail: bool) {
     } else {
         assert_eq!(result.unwrap(), StdioEnd::ClientClosed);
     }
+}
+
+#[tokio::test]
+async fn what_is_still_held_when_the_session_has_ended_is_drained() {
+    let directory = tempfile::tempdir().unwrap();
+    let gate = ConsentGate::new(Utf8Path::from_path(directory.path()).unwrap());
+    let request = ReplyRequest {
+        channel_id: serenity::model::id::ChannelId::new(42),
+        content: "held text".to_owned(),
+        reply_to_message_id: None,
+        suppress_ping: false,
+        suppress_embeds: false,
+        pending_diary_records: Vec::new(),
+        fence_context: None,
+        first_posted: None,
+        forum_post: None,
+    };
+    let reason = RejectReason {
+        matches: Vec::new(),
+    };
+    let ttl = Duration::from_secs(60);
+    let _ticket = gate
+        .bounce(request, reason, ttl, 5, std::time::Instant::now())
+        .await;
+
+    let session = async {
+        assert_eq!(gate.pending().await, 1, "the drain waits for the session");
+        "ended"
+    };
+    assert_eq!(end_session(session, &gate).await, "ended");
+    assert_eq!(gate.pending().await, 0);
 }
 
 #[test]
@@ -236,7 +286,10 @@ async fn a_failure_inside_the_signal_poll_keeps_its_cause() {
 #[tokio::test]
 async fn a_panicked_mcp_task_is_a_drain_failure() {
     let mcp = tokio::spawn(async { panic!("mcp panic sentinel") });
-    let result = drain_shutdown(None, None, None, None, mcp, async {}, async { Ok(()) }).await;
+    let result = drain_shutdown(None, None, Vec::new(), None, mcp, async {}, async {
+        Ok(())
+    })
+    .await;
     match result.unwrap_err().kind {
         StartupErrorKind::McpDrain(source) => assert!(source.is_panic()),
         other => panic!("MCP join failure was lost: {other:?}"),
@@ -549,15 +602,15 @@ fn oh_my_pi_cli_selection_preserves_existing_default() {
 }
 #[test]
 fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
-    let error = validate_teams_control(HarnessSelection::OhMyPi, true, false, None).unwrap_err();
+    let error = validate_teams_control(HarnessSelection::OhMyPi, true, None, None).unwrap_err();
     assert!(matches!(error.kind, StartupErrorKind::OmpControlRequired));
-    assert!(validate_teams_control(HarnessSelection::OhMyPi, false, false, None).is_ok());
-    assert!(validate_teams_control(HarnessSelection::Codex, true, false, None).is_ok());
+    assert!(validate_teams_control(HarnessSelection::OhMyPi, false, None, None).is_ok());
+    assert!(validate_teams_control(HarnessSelection::Codex, true, None, None).is_ok());
     assert!(
         validate_teams_control(
             HarnessSelection::OhMyPi,
             true,
-            false,
+            None,
             Some(Utf8Path::new("/private/control.sock"))
         )
         .is_ok()
@@ -565,18 +618,68 @@ fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
 }
 
 #[test]
+fn ci_only_omp_control_boundary_names_ci_in_its_display() {
+    let config: crate::config::Config =
+        toml::from_str("[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'")
+            .unwrap();
+    let teams_enabled = false;
+    let slack_enabled = false;
+    let resident_ingress = teams_enabled || slack_enabled || config.ci.is_some();
+    let absent = super::Cli::try_parse_from(["dione", "--mode", "oh-my-pi"]).unwrap();
+    let error = validate_teams_control(
+        absent.mode,
+        resident_ingress,
+        None,
+        absent.resident_control_socket.as_deref(),
+    )
+    .unwrap_err();
+    assert!(matches!(error.kind, StartupErrorKind::OmpControlRequired));
+    assert_eq!(
+        error.to_string(),
+        "--resident-control-socket is required for Teams, Slack, or CI in --mode oh-my-pi"
+    );
+    let present = super::Cli::try_parse_from([
+        "dione",
+        "--mode",
+        "oh-my-pi",
+        "--resident-control-socket",
+        "/private/control.sock",
+    ])
+    .unwrap();
+    assert!(
+        validate_teams_control(
+            present.mode,
+            resident_ingress,
+            None,
+            present.resident_control_socket.as_deref(),
+        )
+        .is_ok()
+    );
+    let omitted = crate::config::Config::default();
+    assert!(validate_teams_control(absent.mode, omitted.ci.is_some(), None, None).is_ok());
+}
+
+#[cfg(feature = "periapsis")]
+#[test]
 fn startup_refuses_periapsis_under_oh_my_pi_with_or_without_the_control_socket() {
     let socket = Utf8Path::new("/private/control.sock");
+    let config = crate::config::Config::default();
+    let switch = crate::plugins::enabled(&config, &|_| Ok("token".to_owned()))[0].switch;
     for (teams_or_slack, socket) in [
         (false, None),
         (false, Some(socket)),
         (true, None),
         (true, Some(socket)),
     ] {
-        let error = validate_teams_control(HarnessSelection::OhMyPi, teams_or_slack, true, socket)
-            .unwrap_err();
+        let error = validate_teams_control(
+            HarnessSelection::OhMyPi,
+            teams_or_slack,
+            Some(switch),
+            socket,
+        )
+        .unwrap_err();
         assert!(
-            matches!(error.kind, StartupErrorKind::PeriapsisOmpUnsupported),
+            matches!(error.kind, StartupErrorKind::PluginOmpUnsupported(_)),
             "teams_or_slack={teams_or_slack} socket={socket:?}: {error}"
         );
         assert_eq!(
@@ -585,7 +688,7 @@ fn startup_refuses_periapsis_under_oh_my_pi_with_or_without_the_control_socket()
         );
     }
     for mode in [HarnessSelection::ClaudeCode, HarnessSelection::Codex] {
-        assert!(validate_teams_control(mode, false, true, None).is_ok());
+        assert!(validate_teams_control(mode, false, Some(switch), None).is_ok());
     }
 }
 
@@ -836,79 +939,125 @@ id = 'C2'",
     }
 }
 
-fn periapsis_config() -> crate::config::PeriapsisConfig {
-    crate::config::PeriapsisConfig {
-        body: Some("test-body".parse().unwrap()),
-        construct: Some(crate::periapsis::ConstructName::new("TestConstruct").unwrap()),
-        ..crate::config::PeriapsisConfig::default()
-    }
-}
-
+#[cfg(feature = "periapsis")]
 #[tokio::test]
-async fn startup_periapsis_is_off_without_its_token_and_refuses_an_unusable_one() {
-    let session = HarnessSession::claude();
-    for (read, enabled) in [
-        (VarError::NotPresent, false),
-        (VarError::NotUnicode(OsString::from("opaque")), true),
-    ] {
-        let token = EnabledPlatforms::read(|_| Err(read.clone())).periapsis_token;
-        assert_eq!(token.is_some(), enabled);
-        let prepared = prepare_periapsis(&session, &periapsis_config(), token, unread);
-        match prepared {
-            Ok(prepared) => assert!(!enabled && prepared.is_none()),
-            Err(error) => assert!(
-                enabled && matches!(error.kind, StartupErrorKind::PeriapsisToken(_)),
-                "{error}"
-            ),
-        }
-    }
-    let error = prepare_periapsis(
-        &session,
-        &periapsis_config(),
-        Some(Ok(SecretString::from(String::new()))),
-        unread,
+async fn startup_refuses_a_plugin_without_a_resident_inbox() {
+    let config: crate::config::Config =
+        toml::from_str("[periapsis]\nbody = 'test-body'\nconstruct = 'TestConstruct'").unwrap();
+    let plugins = crate::plugins::enabled(&config, &|_| Ok("token".to_owned()));
+    let error = load_plugins(
+        &HarnessSession::claude(),
+        plugins,
+        |key| panic!("{key} must not be read"),
+        contain::Limits::DEFAULT,
     )
+    .await
     .err()
     .unwrap();
-    assert_eq!(error.to_string(), "PERIAPSIS_BODY_TOKEN is empty");
+    assert!(matches!(error.kind, StartupErrorKind::Harness(_)));
+}
+
+async fn codex_session(directory: &tempfile::TempDir) -> HarnessSession {
+    let state = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let discord = crate::core::ModuleInstanceId::new(
+        crate::core::ProviderId::new("discord").unwrap(),
+        crate::core::ModuleSlotId::new("primary").unwrap(),
+    );
+    let options =
+        CodexSessionOptions::new(None, None, crate::codex::LegacyDiscordScope::new(discord));
+    HarnessSession::codex(&state, options).await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_gives_up_on_a_plugin_that_does_not_stop() {
+    let stuck = tokio::spawn(std::future::pending::<()>());
+    let mcp = tokio::spawn(async { StdioEnd::ClientClosed });
+    let drain = drain_shutdown(
+        None,
+        None,
+        vec![("stuck", stuck)],
+        None,
+        mcp,
+        async {},
+        async { Ok(()) },
+    );
+    let stopped = timeout(contain::STOP_LIMIT * 2, drain)
+        .await
+        .expect("shutdown does not wait for a plugin forever")
+        .unwrap();
+    assert_eq!(stopped, StdioEnd::ClientClosed);
 }
 
 #[tokio::test]
-async fn startup_periapsis_requires_body_construct_and_a_resident_inbox() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
-    let token = || -> Option<Result<SecretString, SecretEnvironmentError>> {
-        Some(Ok(SecretString::from("token".to_owned())))
+async fn startup_goes_on_without_a_plugin_that_panics_or_hangs_while_loading() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = codex_session(&directory).await;
+    let (_release, spin) = looping();
+    let plugins = vec![
+        plugin("panics", |_| panic!("plugin load panic sentinel")),
+        plugin("hangs", move |_| {
+            spin();
+            Ok(idle())
+        }),
+        plugin("healthy", |_| Ok(idle())),
+    ];
+    let limits = contain::Limits {
+        load: Duration::from_secs(2),
+        ..contain::Limits::DEFAULT
     };
-    let unset = |_: &str| Err(VarError::NotPresent);
-    let claude = HarnessSession::claude();
-    for (config, message) in [
-        (
-            crate::config::PeriapsisConfig {
-                body: None,
-                ..periapsis_config()
-            },
-            "periapsis.body is required when PERIAPSIS_BODY_TOKEN is set",
-        ),
-        (
-            crate::config::PeriapsisConfig {
-                construct: None,
-                ..periapsis_config()
-            },
-            "periapsis.construct is required when PERIAPSIS_BODY_TOKEN is set",
-        ),
-    ] {
-        let error = prepare_periapsis(&claude, &config, token(), unset)
-            .err()
-            .unwrap();
-        assert_eq!(error.to_string(), message);
-    }
-    let error = prepare_periapsis(&claude, &periapsis_config(), token(), unset)
-        .err()
-        .unwrap();
-    assert!(matches!(error.kind, StartupErrorKind::Harness(_)));
+    let loaded = timeout(
+        Duration::from_secs(10),
+        load_plugins(&session, plugins, no_environment, limits),
+    )
+    .await
+    .expect("a hung load does not hold startup")
+    .unwrap();
+    let names: Vec<_> = loaded.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["healthy"]);
+}
 
-    let codex = HarnessSession::codex(
+#[tokio::test]
+async fn startup_stops_for_a_plugin_that_refuses_its_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = codex_session(&directory).await;
+    let refusing = plugin("refusing", |_| Err("its settings are wrong".into()));
+    let error = load_plugins(
+        &session,
+        vec![refusing],
+        no_environment,
+        contain::Limits::DEFAULT,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(error.kind, StartupErrorKind::Plugin(_)));
+    assert_eq!(error.to_string(), "its settings are wrong");
+}
+
+#[tokio::test]
+async fn omitted_ci_config_never_requests_a_resident_secret_or_ci_store() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let config: crate::config::Config = toml::from_str("").unwrap();
+    let prepared = super::prepare_ci(
+        &HarnessSession::claude(),
+        &state,
+        config.ci.as_ref(),
+        |_| panic!("omitted config must not read even legacy static or secret environment"),
+    )
+    .await
+    .unwrap();
+    assert!(prepared.is_none());
+    assert!(!state.join("ci-selected-waits.lock").exists());
+    assert!(!state.join("ci-selected-waits.json").exists());
+}
+
+#[tokio::test]
+async fn ci_startup_uses_validated_toml_and_reads_only_protected_secret_environment() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let config: crate::config::Config=toml::from_str("[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'\nlisten_addr='127.0.0.1:0'").unwrap();
+    let session = HarnessSession::codex(
         &state,
         CodexSessionOptions::new(
             None,
@@ -921,28 +1070,57 @@ async fn startup_periapsis_requires_body_construct_and_a_resident_inbox() {
     )
     .await
     .unwrap();
-    let prepared = prepare_periapsis(&codex, &periapsis_config(), token(), unset)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        prepared.listen,
-        "127.0.0.1:3979".parse::<SocketAddr>().unwrap()
-    );
-    let error = prepare_periapsis(&codex, &periapsis_config(), token(), |key| {
-        assert_eq!(key, "PERIAPSIS_LISTEN_ADDR");
-        Ok("invalid".to_owned())
+    let reads = std::sync::Mutex::new(Vec::new());
+    let prepared = super::prepare_ci(&session, &state, config.ci.as_ref(), |name| {
+        reads.lock().unwrap().push(name.to_owned());
+        match name {
+            "DIONE_CI_READ_TOKEN" => Ok("synthetic-read-token".into()),
+            "DIONE_CI_WEBHOOK_SECRET" => Ok("a".repeat(32)),
+            _ => panic!("static settings must not be sourced from environment"),
+        }
     })
-    .err()
-    .unwrap();
-    assert_eq!(error.to_string(), "PERIAPSIS_LISTEN_ADDR is invalid");
-    let prepared = prepare_periapsis(&codex, &periapsis_config(), token(), |key| {
-        assert_eq!(key, "PERIAPSIS_LISTEN_ADDR");
-        Ok("127.0.0.1:0".to_owned())
-    })
+    .await
     .unwrap()
     .unwrap();
     assert_eq!(
-        prepared.listen,
-        "127.0.0.1:0".parse::<SocketAddr>().unwrap()
+        *reads.lock().unwrap(),
+        vec!["DIONE_CI_READ_TOKEN", "DIONE_CI_WEBHOOK_SECRET"]
     );
+    assert_eq!(prepared.tools().unwrap().len(), 2);
+    assert!(state.join("ci-selected-waits.lock").is_file());
+    assert!(
+        !state.join("ci-selected-waits.json").exists(),
+        "preparation does not register a wait"
+    );
+}
+
+#[tokio::test]
+async fn configured_ci_with_missing_secrets_refuses_before_ci_store_creation() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let config: crate::config::Config =
+        toml::from_str("[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'")
+            .unwrap();
+    let session = HarnessSession::codex(
+        &state,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    )
+    .await
+    .unwrap();
+    let error = super::prepare_ci(&session, &state, config.ci.as_ref(), |_| {
+        Err(VarError::NotPresent)
+    })
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(error.kind, StartupErrorKind::Ci(_)));
+    assert!(!state.join("ci-selected-waits.lock").exists());
+    assert!(!state.join("ci-selected-waits.json").exists());
 }

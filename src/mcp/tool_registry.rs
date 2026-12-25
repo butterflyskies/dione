@@ -98,6 +98,12 @@ impl ToolDefinition {
     pub(crate) fn name(&self) -> &ToolName {
         &self.name
     }
+    /// The argument names the schema advertises, or `None` for a schema that
+    /// lists none and so accepts any.
+    pub(crate) fn argument_names(&self) -> Option<impl Iterator<Item = &str>> {
+        let properties = self.input_schema.get("properties")?.as_object()?;
+        Some(properties.keys().map(String::as_str))
+    }
     pub(crate) fn resident(&self) -> bool {
         self.resident
     }
@@ -161,6 +167,16 @@ impl RegisteredTool {
         arguments: &'a Value,
     ) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         self.handler.call(arguments)
+    }
+    pub(crate) fn definition(&self) -> &ToolDefinition {
+        &self.definition
+    }
+    /// The same definition, answered by what `wrap` puts around this handler.
+    pub(crate) fn wrapped(self, wrap: impl FnOnce(Arc<dyn McpTool>) -> Arc<dyn McpTool>) -> Self {
+        Self {
+            definition: self.definition,
+            handler: wrap(self.handler),
+        }
     }
 }
 

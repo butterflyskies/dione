@@ -1,11 +1,18 @@
 use crate::{
     config::{ChannelPolicy, DmPolicy, LoadedConfig},
-    discord::verified_action::LifecycleProvenance,
+    discord::verified_action::{LifecycleProvenance, effective_user_id},
+    opened_file::{OpenedFile, same_file},
     state::SharedState,
 };
 use camino::Utf8Path;
 use regex::RegexSet;
-use std::fs;
+use serenity::model::id::UserId;
+use std::{
+    ffi::OsStr,
+    fs::{self, File, Metadata},
+    io,
+    path::{Path, PathBuf},
+};
 
 // ── Decision type ─────────────────────────────────────────────────────────────
 
@@ -51,6 +58,9 @@ pub(crate) enum ReplyParentResolution {
     Clear,
     /// A reply whose parent author resolved to an id on the ignore list.
     ParentIgnored,
+    /// A reply whose parent was written by a blocked bot: one that
+    /// `access.allow_from` doesn't list, and not the construct itself (#1007).
+    ParentBlockedBot,
     /// A reply whose parent author could not be determined (not inlined, not in
     /// the ledger, and the bounded live fetch failed or timed out).
     Unresolvable,
@@ -62,17 +72,22 @@ pub(crate) enum ReplyParentResolution {
 /// an ignored *author* does (handled by [`InboundGate::check_dm`] /
 /// [`InboundGate::check_guild`]). A reply to an ignored parent is admitted with
 /// the quoted preview stripped, because that preview is the sole content-leak
-/// vector a reply carries from the ignored person.
+/// vector a reply carries from the ignored person. A reply to a blocked bot is
+/// treated the same way (#1007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplyParentAction {
     /// Deliver, keeping the quoted preview.
     Admit,
-    /// Deliver, but force `reply_to_content_preview = None` (parent ignored, or
-    /// unresolvable under fail-open).
+    /// Deliver, but force `reply_to_content_preview = None` (parent ignored or a
+    /// blocked bot, or unresolvable under fail-open).
     AdmitRedactPreview,
     /// Drop the whole reply — only reachable when the parent is unresolvable
     /// AND the flagged fail policy is fail-closed.
     DropUnresolved,
+    /// Drop a forward of a message an ignored person wrote (#373).
+    DropForwardIgnored,
+    /// Drop a forward whose original author can't be found (#373).
+    DropForwardUnresolved,
 }
 
 impl ReplyParentAction {
@@ -81,9 +96,35 @@ impl ReplyParentAction {
         matches!(self, Self::AdmitRedactPreview)
     }
 
-    /// Whether the handler must suppress the reply entirely.
+    /// Whether the handler must suppress the message entirely.
     pub(crate) fn drops(self) -> bool {
-        matches!(self, Self::DropUnresolved)
+        matches!(self, Self::DropUnresolved) || self.forward_drop_reason().is_some()
+    }
+
+    /// Why the message is dropped as a forward, as the log names it. `None` if
+    /// it isn't.
+    pub(crate) fn forward_drop_reason(self) -> Option<&'static str> {
+        match self {
+            Self::DropForwardIgnored => Some("ignored-author"),
+            Self::DropForwardUnresolved => Some("unresolvable-source"),
+            Self::Admit | Self::AdmitRedactPreview | Self::DropUnresolved => None,
+        }
+    }
+}
+
+/// Decide what happens to a forward while the ignore list has entries (#373).
+///
+/// The one place that holds this choice, for live messages, reads and
+/// attention. A forward is its original author's own words, so an author that
+/// can't be found is treated as ignored, whatever
+/// [`IGNORE_REPLY_PARENT_FAIL_CLOSED`] says about replies.
+pub(crate) fn classify_forward(author: ReplyParentResolution) -> ReplyParentAction {
+    match author {
+        ReplyParentResolution::Clear => ReplyParentAction::Admit,
+        ReplyParentResolution::ParentIgnored => ReplyParentAction::DropForwardIgnored,
+        ReplyParentResolution::ParentBlockedBot | ReplyParentResolution::Unresolvable => {
+            ReplyParentAction::DropForwardUnresolved
+        }
     }
 }
 
@@ -100,7 +141,9 @@ pub(crate) fn classify_reply_parent_ignore(
 ) -> ReplyParentAction {
     match resolution {
         ReplyParentResolution::Clear => ReplyParentAction::Admit,
-        ReplyParentResolution::ParentIgnored => ReplyParentAction::AdmitRedactPreview,
+        ReplyParentResolution::ParentIgnored | ReplyParentResolution::ParentBlockedBot => {
+            ReplyParentAction::AdmitRedactPreview
+        }
         ReplyParentResolution::Unresolvable => {
             if fail_closed {
                 ReplyParentAction::DropUnresolved
@@ -134,6 +177,23 @@ pub(crate) fn classify_reply_parent_ignore_default(
 /// not here.
 pub(crate) fn author_ignored(config: &LoadedConfig, author_id: u64) -> bool {
     config.is_ignored(author_id)
+}
+
+/// The ignore list for a message whose transport was verified. It covers the
+/// sender and, for a generic webhook, whoever made the webhook: they control
+/// what it posts (#484). An unknown sender, as when PluralKit doesn't answer or
+/// Discord doesn't say who made the webhook, may be anyone, so any entry on the
+/// list covers it (#639).
+pub(crate) fn sender_ignored(
+    config: &LoadedConfig,
+    actor: UserId,
+    provenance: Option<&LifecycleProvenance>,
+) -> bool {
+    match provenance {
+        Some(unknown) if !unknown.sender_known() => !config.ignored_ids.is_empty(),
+        Some(LifecycleProvenance::AppOnly { creator }) if config.is_ignored(creator.get()) => true,
+        _ => config.is_ignored(effective_user_id(provenance, actor).get()),
+    }
 }
 
 // ── Inbound gate ──────────────────────────────────────────────────────────────
@@ -203,7 +263,8 @@ impl InboundGate {
         let muted = guild_id.is_some_and(|gid| {
             crate::mute_store::global().is_some_and(|store| store.is_guild_muted(gid))
         });
-        let policy = match channel_envelope(config, channel_id, muted, is_mentioned) {
+        let mention = MentionCheck::new(is_mentioned, sender_id, None);
+        let policy = match channel_envelope(config, channel_id, muted, mention) {
             Ok(policy) => policy,
             Err(reason) => {
                 tracing::debug!(channel_id, sender_id, ?reason, "guild message dropped");
@@ -226,39 +287,29 @@ impl InboundGate {
         GateDecision::Deliver
     }
 
-    /// Decides what to do with an inbound reaction on the **identity-ignore
-    /// axis only**. O(1) ignore-list check: an identity-ignored reactor drops,
-    /// exactly as a message from them would ([`check_dm`] / [`check_guild`]);
-    /// everyone else delivers.
+    /// Decides what to do with a reaction on one of the bot's own messages,
+    /// under the rules a direct message from the same user would meet (#404).
     ///
-    /// #400: reactions were the one inbound ingress the identity ignore never
-    /// closed. `reaction_add` gated guild mutes but not the reactor's identity,
-    /// so an ignored user's reaction still reached the construct. Guild mute
-    /// stays in the caller (it reads the live mute store); this closes the
-    /// identity-ignore half symmetrically with the message path.
+    /// The bot's own message is the target, so the reaction counts as aimed at
+    /// it and satisfies `require_mention`. The caller confirms the authorship
+    /// before it delivers. `gate_channel` is the channel whose policy governs,
+    /// as for [`check_guild`]. A DM reaction has no text to hold for approval,
+    /// so an unknown user's drops where their message would queue.
     ///
-    /// SCOPE — deliberate, and narrower than the message gate: this consults
-    /// ONLY identity ignore. Channel opt-in, `require_mention`, `dm_policy`, and
-    /// per-channel `allow_from` are intentionally NOT checked, so a
-    /// non-ignored-but-unauthorized user (revoked from `allow_from`, or under
-    /// `dm_policy=drop`) can still surface a reaction on a bot-authored message.
-    /// Exposure is bounded because a reaction only reaches `reaction_add` for a
-    /// message the bot itself authored — but this is NOT full policy parity, and
-    /// reactions are not rate-limited (`message_rate_limit_key` covers only
-    /// `Message` events). Full reaction policy parity + rate-limiting is a
-    /// separate, larger scope outside #400.
-    ///
-    /// [`check_dm`]: Self::check_dm
     /// [`check_guild`]: Self::check_guild
-    pub(crate) fn check_reaction(config: &LoadedConfig, reactor_id: u64) -> GateDecision {
-        if author_ignored(config, reactor_id) {
-            tracing::debug!(
-                reactor_id,
-                "reaction dropped: reactor on identity ignore list"
-            );
-            return GateDecision::Drop;
+    pub(crate) fn check_reaction(
+        config: &LoadedConfig,
+        gate_channel: u64,
+        reactor_id: u64,
+        guild_id: Option<u64>,
+    ) -> GateDecision {
+        if guild_id.is_some() {
+            return Self::check_guild(config, gate_channel, reactor_id, true, guild_id);
         }
-        GateDecision::Deliver
+        match Self::check_dm(config, reactor_id) {
+            GateDecision::Queue => GateDecision::Drop,
+            decision => decision,
+        }
     }
 }
 
@@ -268,65 +319,158 @@ impl InboundGate {
 pub struct OutboundGate;
 
 impl OutboundGate {
-    /// Returns `true` if the bot may send to `channel_id`: a recorded DM
-    /// channel, an opted-in channel, or a cached thread of an opted-in parent.
+    /// Returns `true` if the bot may send to `channel_id`: a DM channel recorded
+    /// since startup, a remembered one with a person whose DMs the current
+    /// config still delivers, an opted-in channel, or a cached thread of an
+    /// opted-in parent.
+    ///
+    /// Asks nothing of Discord, so a thread that isn't cached is `false`.
+    /// Tool calls go through `discord::outbound::authorize`, which looks it up.
     pub fn allows(config: &LoadedConfig, state: &SharedState, channel_id: u64) -> bool {
         let parent = state.thread_parents.get(&channel_id).copied().flatten();
         state.dm_channel_ids.contains(&channel_id)
+            || state
+                .remembered_dm_person(channel_id)
+                .is_some_and(|person| {
+                    InboundGate::check_dm(config, person.get()) == GateDecision::Deliver
+                })
             || config
                 .channel_policy(gate_channel(config, channel_id, parent))
                 .is_some()
     }
 
     /// Returns `true` if `path` may be sent as a file attachment.
-    ///
-    /// Files inside `state_dir` are rejected except those under `state_dir/inbox/`.
-    /// Uses `fs::canonicalize` to resolve symlinks.
     pub fn check_file_send(path: &Utf8Path, state_dir: &Utf8Path) -> bool {
-        // Canonicalize both paths to resolve symlinks.
-        let canon_path = match fs::canonicalize(path.as_std_path()) {
-            Ok(p) => p,
+        let config_path = crate::config::config_path(state_dir);
+        Self::resolve_file_send_with(path, state_dir, &config_path).is_some()
+    }
+
+    /// Opens a file to send as an attachment, or returns `None` when it may not
+    /// be sent. Send what this opened, and don't open `path` again.
+    ///
+    /// Refused are the system's own folders (see [`SYSTEM_FOLDERS`]), the config
+    /// file in use with its copies, and everything in `state_dir` except
+    /// `state_dir/inbox/`.
+    pub(crate) fn open_file_send(
+        path: &Utf8Path,
+        state_dir: &Utf8Path,
+    ) -> io::Result<Option<File>> {
+        let config_path = crate::config::config_path(state_dir);
+        // Checked before the open too, because opening a device can do something.
+        match Self::resolve_file_send_with(path, state_dir, &config_path) {
+            Some(resolved) => Self::open_resolved(&resolved, state_dir, &config_path),
+            None => Ok(None),
+        }
+    }
+
+    /// Opens `resolved` and checks the file that is open: a folder in the path
+    /// can have been swapped since `resolved` was checked.
+    fn open_resolved(
+        resolved: &Path,
+        state_dir: &Utf8Path,
+        config_path: &Utf8Path,
+    ) -> io::Result<Option<File>> {
+        let opened = OpenedFile::open(resolved)?;
+        let permitted =
+            Self::permits_file_send(&opened.path, &opened.metadata, state_dir, config_path);
+        Ok(permitted.then_some(opened.file))
+    }
+
+    fn resolve_file_send_with(
+        path: &Utf8Path,
+        state_dir: &Utf8Path,
+        config_path: &Utf8Path,
+    ) -> Option<PathBuf> {
+        let real = fs::canonicalize(path.as_std_path())
+            .and_then(|resolved| Ok((fs::metadata(&resolved)?, resolved)));
+        let (metadata, resolved) = match real {
+            Ok(real) => real,
             Err(e) => {
                 tracing::warn!(path = %path, error = %e, "file send rejected: cannot canonicalize");
-                return false;
+                return None;
             }
         };
+        Self::permits_file_send(&resolved, &metadata, state_dir, config_path).then_some(resolved)
+    }
 
-        let canon_state_dir = match fs::canonicalize(state_dir.as_std_path()) {
-            Ok(p) => p,
-            Err(_) => {
-                // State dir may not exist yet — if it can't be canonicalized,
-                // treat its prefix check as non-applicable and allow.
-                return true;
-            }
-        };
-
-        // Allow inbox/ subdirectory.
-        let inbox = canon_state_dir.join("inbox");
-        if canon_path.starts_with(&inbox) {
-            return true;
+    /// Decides about a file by its real path and by what the file itself is.
+    fn permits_file_send(
+        resolved: &Path,
+        metadata: &Metadata,
+        state_dir: &Utf8Path,
+        config_path: &Utf8Path,
+    ) -> bool {
+        let path = resolved.display();
+        if SYSTEM_FOLDERS
+            .iter()
+            .any(|folder| resolved.starts_with(folder))
+        {
+            tracing::warn!(%path, "file send rejected: path is in a system folder");
+            return false;
+        }
+        if is_config_file(resolved, metadata, config_path) {
+            tracing::warn!(%path, "file send rejected: path is Dione's config file");
+            return false;
         }
 
-        // Reject anything else inside the state directory.
-        if canon_path.starts_with(&canon_state_dir) {
+        // A state dir that can't be resolved, such as one that doesn't exist
+        // yet, holds nothing to protect.
+        if let Ok(state_dir) = fs::canonicalize(state_dir.as_std_path())
+            && resolved.starts_with(&state_dir)
+            && !resolved.starts_with(state_dir.join("inbox"))
+        {
             tracing::warn!(
-                path = %path,
-                state_dir = %state_dir,
+                %path,
+                state_dir = %state_dir.display(),
                 "file send rejected: path is inside state dir"
             );
             return false;
         }
-
-        // Path is outside the state directory — allowed.
         true
     }
+}
+
+/// Folders where the system shows processes and devices as files. Nothing in
+/// them is a file to share, and some of it is secret (#1155).
+const SYSTEM_FOLDERS: [&str; 3] = ["/proc", "/sys", "/dev"];
+
+/// Whether a file is the config file, or one of the copies Dione keeps beside it
+/// under its name and a further ending. All of them can hold secrets. A hard
+/// link is the same file under another path, so the files are compared too.
+fn is_config_file(resolved: &Path, metadata: &Metadata, config_path: &Utf8Path) -> bool {
+    let same = |path: &Path| fs::metadata(path).is_ok_and(|found| same_file(&found, metadata));
+    if same(config_path.as_std_path())
+        || fs::canonicalize(config_path.as_std_path()).is_ok_and(|config| config == resolved)
+    {
+        return true;
+    }
+    let Some(name) = config_path.file_name() else {
+        return false;
+    };
+    let folder = match config_path.parent() {
+        Some(folder) if !folder.as_str().is_empty() => folder,
+        _ => Utf8Path::new("."),
+    };
+    let named_like_it = |file: &OsStr| {
+        file.to_str()
+            .and_then(|file| file.strip_prefix(name))
+            .is_some_and(|ending| ending.is_empty() || ending.starts_with('.'))
+    };
+    let beside = resolved.file_name().is_some_and(named_like_it)
+        && fs::canonicalize(folder.as_std_path())
+            .is_ok_and(|folder| resolved.parent() == Some(folder.as_path()));
+    beside
+        || fs::read_dir(folder.as_std_path()).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| named_like_it(&entry.file_name()) && same(&entry.path()))
+        })
 }
 
 /// Detects whether a message constitutes a mention of the bot.
 pub struct MentionDetector;
 
 /// Typed evidence that a guild message was directed to the construct.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MentionKind {
     /// Discord carried an explicit mention of the construct's bot user.
@@ -440,19 +584,62 @@ pub(crate) enum GuildPreflight {
     NotOptedIn,
     /// The guild is muted.
     GuildMuted,
-    /// The channel requires a mention and the message carries none.
+    /// The channel requires a mention, the message carries none, and its sender
+    /// isn't exempt.
     MentionRequired,
     /// No preflight drop applies; continue to the full gate.
     Proceed,
 }
 
+/// What `require_mention` judges: whether the message mentions the construct,
+/// and who sent it.
+#[derive(Clone, Copy)]
+pub(crate) struct MentionCheck {
+    mentioned: bool,
+    /// The person known to have sent it. `None` for a webhook that isn't a
+    /// verified proxy: anyone can type the name on such a message.
+    person: Option<u64>,
+}
+
+impl MentionCheck {
+    pub(crate) fn new(
+        mentioned: bool,
+        actor_id: u64,
+        provenance: Option<&LifecycleProvenance>,
+    ) -> Self {
+        let person = match provenance {
+            None => Some(actor_id),
+            Some(LifecycleProvenance::Represented {
+                discord_user_id, ..
+            }) => Some(discord_user_id.get()),
+            Some(
+                LifecycleProvenance::AppOnly { .. }
+                | LifecycleProvenance::Unavailable
+                | LifecycleProvenance::Unverified,
+            ) => None,
+        };
+        Self { mentioned, person }
+    }
+
+    /// Whether `require_mention` is met: by a mention, or because the channel's
+    /// `mention_exempt` lists the sender (#190). An exempt sender's message
+    /// still doesn't count as a mention anywhere else.
+    fn passes(self, policy: &ChannelPolicy) -> bool {
+        !policy.require_mention
+            || self.mentioned
+            || self
+                .person
+                .is_some_and(|person| policy.mention_exempt.contains(&person))
+    }
+}
+
 /// The guild envelope, checked in order: the gate channel is opted in, the
-/// guild is not muted, and a required mention is present.
+/// guild is not muted, and a required mention is present or waived.
 pub(crate) fn channel_envelope(
     config: &LoadedConfig,
     gate_channel: u64,
     muted: bool,
-    mentioned: bool,
+    mention: MentionCheck,
 ) -> Result<&ChannelPolicy, GuildPreflight> {
     let policy = config
         .channel_policy(gate_channel)
@@ -460,7 +647,7 @@ pub(crate) fn channel_envelope(
     if muted {
         return Err(GuildPreflight::GuildMuted);
     }
-    if policy.require_mention && !mentioned {
+    if !mention.passes(policy) {
         return Err(GuildPreflight::MentionRequired);
     }
     Ok(policy)
@@ -470,7 +657,7 @@ pub(crate) fn channel_envelope(
 /// everyone. A direct author (`provenance` is `None`) must be in
 /// `allow_from`: provider-specific selectors cannot authorize a direct
 /// transport. A represented sender needs a listed user, system or member.
-/// App-only and unavailable senders are refused.
+/// App-only and unknown senders are refused.
 pub(crate) fn channel_admits(
     policy: &ChannelPolicy,
     actor_id: u64,
@@ -490,7 +677,11 @@ pub(crate) fn channel_admits(
                 || system_id.is_some_and(|id| policy.allow_pk_systems.contains(&id.to_string()))
                 || member_id.is_some_and(|id| policy.allow_pk_members.contains(&id.to_string()))
         }
-        Some(LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable) => false,
+        Some(
+            LifecycleProvenance::AppOnly { .. }
+            | LifecycleProvenance::Unavailable
+            | LifecycleProvenance::Unverified,
+        ) => false,
     }
 }
 
@@ -506,6 +697,7 @@ pub(crate) fn bot_author_dropped(config: &LoadedConfig, is_bot: bool, user_id: u
 mod tests {
     use super::*;
     use crate::config::{AccessConfig, ChannelConfig, Config, DmPolicy, MentionConfig};
+    use serenity::model::id::{ChannelId, UserId};
 
     fn base_config() -> Config {
         Config {
@@ -598,29 +790,85 @@ mod tests {
         );
     }
 
-    /// #400: a reaction from an identity-ignored user must drop, exactly as a
-    /// message from them would — reactions were the one inbound ingress the
-    /// ignore never closed.
+    // ── Reaction gate tests (#400, #404) ──────────────────────────────────────
+
+    const GUILD: Option<u64> = Some(1);
+
     #[test]
     fn ignored_reactor_reaction_dropped() {
-        let config = ignore_config(&["900"]);
+        let config = ignore_config(&["100", "900"]);
+        for guild_id in [GUILD, None] {
+            // 100 is on the DM allow list; the ignore list overrides it.
+            assert_eq!(
+                InboundGate::check_reaction(&config, 500, 100, guild_id),
+                GateDecision::Drop
+            );
+            assert_eq!(
+                InboundGate::check_reaction(&config, 500, 900, guild_id),
+                GateDecision::Drop
+            );
+        }
+    }
+
+    #[test]
+    fn reaction_in_an_unconfigured_channel_dropped() {
+        let config = loaded(base_config());
         assert_eq!(
-            InboundGate::check_reaction(&config, 900),
-            GateDecision::Drop,
-            "a reaction from an identity-ignored user must drop"
+            InboundGate::check_reaction(&config, 501, 100, GUILD),
+            GateDecision::Drop
         );
     }
 
-    /// A reaction from a non-ignored user is delivered — the ignore gate must
-    /// not over-drop.
     #[test]
-    fn non_ignored_reactor_reaction_delivered() {
-        let config = ignore_config(&["900"]);
+    fn reaction_from_outside_the_channel_allow_from_dropped() {
+        let mut raw = base_config();
+        raw.channels[0].allow_from = vec!["300".to_string()];
+        let config = loaded(raw);
         assert_eq!(
-            InboundGate::check_reaction(&config, 123),
-            GateDecision::Deliver,
-            "a reaction from a non-ignored user must be delivered"
+            InboundGate::check_reaction(&config, 500, 301, GUILD),
+            GateDecision::Drop
         );
+        assert_eq!(
+            InboundGate::check_reaction(&config, 500, 300, GUILD),
+            GateDecision::Deliver
+        );
+    }
+
+    /// A reaction is on the bot's own message, so it counts as a mention.
+    #[test]
+    fn reaction_satisfies_require_mention() {
+        let config = loaded(base_config());
+        assert_eq!(
+            InboundGate::check_guild(&config, 500, 123, false, GUILD),
+            GateDecision::Drop,
+            "channel 500 requires a mention"
+        );
+        assert_eq!(
+            InboundGate::check_reaction(&config, 500, 123, GUILD),
+            GateDecision::Deliver
+        );
+    }
+
+    #[test]
+    fn dm_reaction_follows_the_dm_policy() {
+        for (policy, allowed) in [
+            (DmPolicy::Queue, GateDecision::Deliver),
+            (DmPolicy::Drop, GateDecision::Deliver),
+            (DmPolicy::Disabled, GateDecision::Drop),
+        ] {
+            let mut raw = base_config();
+            raw.access.dm_policy = policy;
+            let config = loaded(raw);
+            assert_eq!(
+                InboundGate::check_reaction(&config, 700, 100, None),
+                allowed
+            );
+            assert_eq!(
+                InboundGate::check_reaction(&config, 700, 999, None),
+                GateDecision::Drop,
+                "an unknown user's reaction never queues"
+            );
+        }
     }
 
     /// #369 v2: a reply to an ignored PARENT is NOT dropped by the gate — only
@@ -698,18 +946,18 @@ mod tests {
         assert!(!action.drops());
     }
 
-    /// An ignored parent ALWAYS redacts the preview and NEVER drops, regardless
-    /// of the fail policy.
-    #[test]
-    fn classify_ignored_parent_redacts_in_both_fail_directions() {
+    /// An ignored or blocked-bot parent ALWAYS redacts the preview and NEVER
+    /// drops, regardless of the fail policy.
+    #[test_case::test_case(ReplyParentResolution::ParentIgnored; "ignored parent")]
+    #[test_case::test_case(ReplyParentResolution::ParentBlockedBot; "blocked bot parent")]
+    fn classify_refused_parent_redacts_in_both_fail_directions(resolution: ReplyParentResolution) {
         for fail_closed in [false, true] {
-            let action =
-                classify_reply_parent_ignore(ReplyParentResolution::ParentIgnored, fail_closed);
+            let action = classify_reply_parent_ignore(resolution, fail_closed);
             assert_eq!(action, ReplyParentAction::AdmitRedactPreview);
             assert!(action.redacts_preview());
             assert!(
                 !action.drops(),
-                "an ignored parent must never drop the reply"
+                "a refused parent must never drop the reply"
             );
         }
     }
@@ -867,6 +1115,40 @@ mod tests {
             &config,
             &outbound_state(&[], &[]),
             9999
+        ));
+    }
+
+    /// A DM channel from before a restart follows today's access rules, not the
+    /// ones it was recorded under (#47).
+    #[test]
+    fn a_remembered_dm_is_allowed_only_while_its_person_is() {
+        let mut state = SharedState::new();
+        state
+            .remembered_dms
+            .insert(ChannelId::new(600), UserId::new(42));
+        let allows = |change: fn(&mut Config), channel| {
+            let mut raw = base_config();
+            raw.access.dm_policy = DmPolicy::Queue;
+            raw.access.allow_from = vec!["42".to_owned()];
+            raw.access.ignore_from = Vec::new();
+            change(&mut raw);
+            OutboundGate::allows(&loaded(raw), &state, channel)
+        };
+
+        assert!(allows(|_| {}, 600));
+        assert!(allows(|raw| raw.access.dm_policy = DmPolicy::Drop, 600));
+        assert!(!allows(|_| {}, 601));
+        assert!(!allows(
+            |raw| raw.access.allow_from = vec!["43".to_owned()],
+            600
+        ));
+        assert!(!allows(
+            |raw| raw.access.ignore_from = vec!["42".to_owned()],
+            600
+        ));
+        assert!(!allows(
+            |raw| raw.access.dm_policy = DmPolicy::Disabled,
+            600
         ));
     }
 
@@ -1044,6 +1326,115 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_file_send_system_folders_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(dir.path()).unwrap();
+        let inbox = state_dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let link = inbox.join("notes.txt");
+        std::os::unix::fs::symlink("/proc/self/environ", &link).unwrap();
+        let by_id = camino::Utf8PathBuf::from(format!("/proc/{}/environ", std::process::id()));
+
+        for path in [
+            Utf8Path::new("/proc/self/environ"),
+            &by_id,
+            &link,
+            Utf8Path::new("/dev/null"),
+        ] {
+            assert!(!OutboundGate::check_file_send(path, state_dir), "{path}");
+            // A state dir that doesn't exist changes nothing.
+            let missing = state_dir.join("missing");
+            assert!(!OutboundGate::check_file_send(path, &missing), "{path}");
+        }
+    }
+
+    // `--config` can put the file, and so its copies, outside the state dir.
+    #[test]
+    fn test_file_send_config_outside_state_dir_rejected() {
+        let state = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(state.path()).unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let folder = Utf8Path::from_path(elsewhere.path()).unwrap();
+        let config = folder.join("seat.toml");
+        for name in ["seat.toml", "seat.toml.lkg", "seat.tomlx", "report.md"] {
+            std::fs::write(folder.join(name), b"text").unwrap();
+        }
+        let resolve = |name: &str| {
+            OutboundGate::resolve_file_send_with(&folder.join(name), state_dir, &config)
+        };
+
+        assert_eq!(resolve("seat.toml"), None);
+        assert_eq!(resolve("seat.toml.lkg"), None);
+        for name in ["seat.tomlx", "report.md"] {
+            let real = std::fs::canonicalize(folder.join(name)).unwrap();
+            assert_eq!(resolve(name), Some(real));
+        }
+    }
+
+    // A hard link is the config file under a name of its own.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_send_hard_link_to_config_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(dir.path()).unwrap();
+        let inbox = state_dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        for (name, linked) in [
+            ("config.toml", "notes.txt"),
+            ("config.toml.lkg", "copy.txt"),
+        ] {
+            std::fs::write(state_dir.join(name), b"text").unwrap();
+            std::fs::hard_link(state_dir.join(name), inbox.join(linked)).unwrap();
+        }
+        std::fs::write(inbox.join("report.md"), b"text").unwrap();
+
+        for (name, sent) in [
+            ("notes.txt", false),
+            ("copy.txt", false),
+            ("report.md", true),
+        ] {
+            assert_eq!(
+                OutboundGate::check_file_send(&inbox.join(name), state_dir),
+                sent,
+                "{name}"
+            );
+        }
+    }
+
+    // The path was checked, and then one of its folders became a link into the
+    // state dir. `open_resolved` is what runs after that check, so this needs no
+    // timing.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_send_folder_swapped_after_the_check_rejected() {
+        let state = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(state.path()).unwrap();
+        std::fs::write(state_dir.join("notes.txt"), b"secret").unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let folder = Utf8Path::from_path(elsewhere.path()).unwrap();
+        std::fs::write(folder.join("notes.txt"), b"harmless").unwrap();
+        std::os::unix::fs::symlink(state_dir, folder.join("swapped")).unwrap();
+        let config = state_dir.join("config.toml");
+        let open = |path: &str| {
+            OutboundGate::open_resolved(folder.join(path).as_std_path(), state_dir, &config)
+                .unwrap()
+        };
+
+        assert!(open("swapped/notes.txt").is_none());
+        assert!(open("notes.txt").is_some());
+    }
+
+    #[test]
+    fn test_file_send_refuses_a_folder() {
+        let state = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(state.path()).unwrap();
+        let inbox = state_dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        assert!(OutboundGate::open_file_send(&inbox, state_dir).is_err());
+    }
+
     // ── Thread-aware outbound gate tests ────────────────────────────────────
 
     // Thread whose parent is allowed → allowed.
@@ -1141,10 +1532,62 @@ mod tests {
 
     fn represented(user: u64, system: Option<&str>, member: Option<&str>) -> LifecycleProvenance {
         LifecycleProvenance::Represented {
-            discord_user_id: serenity::model::id::UserId::new(user),
+            discord_user_id: UserId::new(user),
             system_id: system.map(|id| id.parse().unwrap()),
             member_id: member.map(|id| id.parse().unwrap()),
         }
+    }
+
+    fn app_only(creator: u64) -> LifecycleProvenance {
+        LifecycleProvenance::AppOnly {
+            creator: UserId::new(creator),
+        }
+    }
+
+    #[test_case::test_case(500, None, true; "direct author")]
+    #[test_case::test_case(500, Some(app_only(300)), true; "webhook itself")]
+    #[test_case::test_case(300, Some(app_only(500)), true; "webhook creator")]
+    #[test_case::test_case(300, Some(app_only(400)), false; "webhook of someone else")]
+    #[test_case::test_case(300, Some(represented(500, None, None)), true; "represented user")]
+    #[test_case::test_case(500, Some(represented(300, None, None)), false; "webhook of a represented user")]
+    #[test_case::test_case(300, Some(LifecycleProvenance::Unavailable), true; "sender that could not be resolved")]
+    #[test_case::test_case(300, Some(LifecycleProvenance::Unverified), true; "webhook of an unknown creator")]
+    fn ignore_list_covers_whoever_controls_the_message(
+        actor: u64,
+        provenance: Option<LifecycleProvenance>,
+        ignored: bool,
+    ) {
+        let mut raw = base_config();
+        raw.access.ignore_from = vec!["500".to_string()];
+        assert_eq!(
+            sender_ignored(&loaded(raw), UserId::new(actor), provenance.as_ref()),
+            ignored
+        );
+    }
+
+    #[test_case::test_case(500, None, true; "exempt direct author")]
+    #[test_case::test_case(300, None, false; "another direct author")]
+    #[test_case::test_case(300, Some(represented(500, None, None)), true; "exempt person behind a proxy")]
+    #[test_case::test_case(500, Some(represented(300, None, None)), false; "another person behind a proxy")]
+    #[test_case::test_case(500, Some(app_only(500)), false; "webhook")]
+    #[test_case::test_case(500, Some(LifecycleProvenance::Unavailable), false; "sender that could not be resolved for a mention")]
+    #[test_case::test_case(500, Some(LifecycleProvenance::Unverified), false; "webhook of an unknown maker")]
+    fn only_a_confirmed_person_is_exempt_from_the_mention(
+        actor: u64,
+        provenance: Option<LifecycleProvenance>,
+        exempt: bool,
+    ) {
+        let mut raw = base_config();
+        raw.channels[0].mention_exempt = vec!["500".to_string()];
+        let config = loaded(raw);
+        let judge = |mentioned, muted| {
+            let mention = MentionCheck::new(mentioned, actor, provenance.as_ref());
+            channel_envelope(&config, 500, muted, mention).err()
+        };
+        let required = (!exempt).then_some(GuildPreflight::MentionRequired);
+        assert_eq!(judge(false, false), required);
+        assert_eq!(judge(true, false), None);
+        assert_eq!(judge(false, true), Some(GuildPreflight::GuildMuted));
     }
 
     #[test_case::test_case(100, None, true; "listed direct author")]
@@ -1154,8 +1597,9 @@ mod tests {
     #[test_case::test_case(200, Some(represented(300, None, Some(PK_MEMBER))), true; "listed pk member")]
     #[test_case::test_case(200, Some(represented(300, Some(OTHER_PK), Some(OTHER_PK))), false; "unlisted represented sender")]
     #[test_case::test_case(100, Some(represented(300, None, None)), false; "represented sender is judged without the webhook author")]
-    #[test_case::test_case(100, Some(LifecycleProvenance::AppOnly), false; "app only")]
+    #[test_case::test_case(100, Some(app_only(100)), false; "app only")]
     #[test_case::test_case(100, Some(LifecycleProvenance::Unavailable), false; "unavailable")]
+    #[test_case::test_case(100, Some(LifecycleProvenance::Unverified), false; "unverified")]
     fn filtered_channel_admits_by_identity(
         actor: u64,
         provenance: Option<LifecycleProvenance>,
@@ -1168,8 +1612,9 @@ mod tests {
     }
 
     #[test_case::test_case(None; "direct")]
-    #[test_case::test_case(Some(LifecycleProvenance::AppOnly); "app only")]
+    #[test_case::test_case(Some(app_only(100)); "app only")]
     #[test_case::test_case(Some(LifecycleProvenance::Unavailable); "unavailable")]
+    #[test_case::test_case(Some(LifecycleProvenance::Unverified); "unverified")]
     fn unfiltered_channel_admits_everyone(provenance: Option<LifecycleProvenance>) {
         assert!(channel_admits(
             &channel_policy(false),

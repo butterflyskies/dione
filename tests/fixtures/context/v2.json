@@ -134,6 +134,10 @@
             }
           ]
         },
+        "embeds": {
+          "status": "known",
+          "value": []
+        },
         "observation": {
           "origin": "exact_read",
           "local_truncation": "none",
@@ -316,6 +320,10 @@
             "reason": "not_reported"
           },
           "attachments": {
+            "status": "known",
+            "value": []
+          },
+          "embeds": {
             "status": "known",
             "value": []
           },

@@ -3,5 +3,5 @@ filter = 'test(=codex::app_server::tests::reset_peer_reacquires_expired_lease_an
 threads-required = "num-cpus"
 
 [[profile.default.overrides]]
-filter = 'test(=codex::owned_tests::cancelled_binding_publishes_before_next_owned_binding)'
+filter = 'test(=codex::owned_tests::cancelled_binding_publishes_before_next_owned_binding) | test(=codex::owned_tests::cancelled_admission_finishes_owned_write_and_wakes_consumer)'
 slow-timeout = { period = "30s", terminate-after = 2 }

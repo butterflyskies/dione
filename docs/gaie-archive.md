@@ -150,7 +150,7 @@ batch SHA-256, and oracle-defined raw-payload hashing are tested separately.
 Run the Atom 1b acceptance slice with:
 
 ```console
-cargo nextest run -E 'test(/atom_1b|capture_root_accepts_optional_category_parent|incremental_backfill|incremental_short_after|fresh_backfill_short_before|pagination_cursor|repairs_stale_stream_cursor|default_backfill|wrong_parent|checkpoint|discovery_permutations|root_thread_route_matrix|incompatible_thread_type|archive_cursors/)'
+cargo nextest run -E 'test(/atom_1b|capture_root_accepts_optional_category_parent|resumed_run|incremental_short_after|fresh_backfill_short_before|pagination_cursor|repairs_stale_stream_cursor|default_backfill|wrong_parent|checkpoint|discovery_permutations|root_thread_route_matrix|incompatible_thread_type|archive_cursors/)'
 ```
 
 The expression selects the production discovery/backfill transcripts, root

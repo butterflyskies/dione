@@ -211,8 +211,9 @@ pub(crate) enum VoiceState {
     Idle,
 }
 
-/// The contract's error codes that this endpoint sends. `busy` is never
-/// sent: a `heard` while a turn is open is `bad_frame`.
+/// The contract's error codes that this endpoint sends. `busy` answers a
+/// `heard` the inbox already holds; a `heard` while a turn is open is
+/// `bad_frame`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ErrorCode {
@@ -221,6 +222,7 @@ pub(crate) enum ErrorCode {
     Unauthorized,
     WrongBody,
     Internal,
+    Busy,
 }
 
 #[cfg(test)]

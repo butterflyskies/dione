@@ -56,6 +56,14 @@ pub enum OverflowPolicy {
     Buffer,
 }
 
+/// Longest window or cooldown, in seconds, that a [`TokenBucket`] can run.
+///
+/// The bucket adds each one to an [`Instant`], which panics when the sum
+/// passes the clock's `i64` seconds. Half that range is left for the clock's
+/// own reading, so a value accepted at load stays safe however long the host
+/// runs.
+pub(crate) const MAX_SCOPE_SECS: u64 = i64::MAX.unsigned_abs() / 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeConfig {
     pub max_tokens: u32,

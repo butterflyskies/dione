@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Check official approval review bodies and publish a status on the PR head."""
+"""Check official approval review bodies and candidate-merge CI evidence, and
+publish their statuses on the PR head."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import os
 import re
@@ -26,6 +28,17 @@ MAX_LIST_PAGES = 20
 # PRs into these branches get the receipt status: work PRs into develop and
 # release PRs into main.
 REVIEWED_BASES = frozenset({"main", "develop"})
+CANDIDATE_CONTEXT = "Dione integration / Candidate merge"
+# Forgejo writes each job's task with the job's name, its workflow's file name
+# and the event that started the run. A step cannot change any of them.
+CANDIDATE_JOB = "Candidate merge"
+CANDIDATE_WORKFLOW = "linux.yml"
+# Under `pull_request` a PR runs its own copy of these files, so it could
+# rewrite the job that produces its own candidate-merge evidence.
+HUMAN_ROUTED_PATHS = (".forgejo/workflows/", ".forgejo/scripts/", "scripts/")
+# Forgejo stores task and activity times as Unix seconds and serializes them
+# as RFC 3339 with an offset and no fraction.
+SERVER_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})")
 
 
 class CommitReference(TypedDict):
@@ -52,6 +65,7 @@ class PullRequest(TypedDict):
     state: str
     head: CommitReference
     base: BaseReference
+    merge_base: str
     user: ReviewAuthor
     html_url: str
 
@@ -92,9 +106,13 @@ class ReviewSelection:
 
 @dataclass(frozen=True)
 class PushEvent:
-    """A main-branch push that refreshes open pull requests."""
+    """A push to a reviewed base branch, which refreshes its open pull requests."""
 
     ref: str
+
+    @property
+    def branch(self) -> str:
+        return self.ref.removeprefix("refs/heads/")
 
 
 @dataclass(frozen=True)
@@ -173,7 +191,7 @@ def parse_event(value: object, event_name: str) -> PushEvent | PullEvent:
     fields = object_fields(value, "event")
     if event_name == "push":
         ref = string_field(fields, "ref", "event")
-        if ref != "refs/heads/main":
+        if ref not in {f"refs/heads/{branch}" for branch in REVIEWED_BASES}:
             raise ValueError("unexpected push branch")
         return PushEvent(ref)
     if event_name == "workflow_dispatch":
@@ -233,7 +251,7 @@ def parse_evaluation_pr(target: PrStatusTarget) -> PullRequest:
     return {
         "state": target.state, "head": {"sha": target.head_sha},
         "base": {"sha": target.base_sha, "ref": target.base_ref},
-        "html_url": target.html_url,
+        "merge_base": target.base_sha, "html_url": target.html_url,
         "user": {"login": string_field(user, "login", "PR.user")},
     }
 
@@ -376,12 +394,23 @@ def api_request(opener: OpenerDirector, base_url: str, token: str, path: str,
         return result
 
 
+def list_item_id(item: Mapping[str, object]) -> object:
+    """Identify an item of a Forgejo list by its positive `id`."""
+    return positive_id(item.get("id"), "Forgejo list item.id")
+
+
+def changed_file_path(item: Mapping[str, object]) -> object:
+    """Identify a changed file, which carries no `id`, by its path."""
+    return string_field(item, "filename", "changed file")
+
+
 def complete_list(opener: OpenerDirector, base_url: str, token: str, path: str,
-                  allow_hidden: bool = False) -> list[dict[str, object]]:
+                  allow_hidden: bool = False,
+                  identity: Callable[[Mapping[str, object]], object] = list_item_id) -> list[dict[str, object]]:
     # Review totals include drafts that the API hides from this integration.
     # Scan the reported number of server pages, not the visible item count.
     items: list[dict[str, object]] = []
-    identities: set[int] = set()
+    identities: set[object] = set()
     total: int | None = None
     page = 1
     while total is None or (page - 1) * 50 < total:
@@ -398,7 +427,7 @@ def complete_list(opener: OpenerDirector, base_url: str, token: str, path: str,
         total = reported_total
         for entry in entries:
             item = object_fields(entry, "Forgejo list item")
-            identities.add(positive_id(item.get("id"), "Forgejo list item.id"))
+            identities.add(identity(item))
             items.append(item)
         page += 1
     if len(identities) != len(items) or len(items) > total:
@@ -453,6 +482,220 @@ def official_reviewers(opener: OpenerDirector, base_url: str, token: str, repo: 
     return ReviewSelection(approvals, frozenset(blockers), snapshots)
 
 
+def retract_success(opener: OpenerDirector, base_url: str, token: str, status_path: str,
+                    payload: StatusPayload) -> None:
+    """Replace a success that may have been written, retrying a failed write twice."""
+    for attempt in range(3):
+        try:
+            api_request(opener, base_url, token, status_path, payload)
+            return
+        except Exception:
+            if attempt == 2:
+                raise
+
+
+class CandidateCheckError(Exception):
+    """A candidate-merge check failed; report it on that status, not the receipt's."""
+
+
+@dataclass(frozen=True)
+class CandidateVerdict:
+    """The candidate-merge status, and the base tip a success was measured against."""
+
+    state: Literal["pending", "success"]
+    description: str
+    base_tip: str | None = None
+
+
+def server_time(fields: Mapping[str, object], name: str, context: str) -> datetime:
+    """Read a time Forgejo wrote as an offset-aware datetime."""
+    value = string_field(fields, name, context)
+    if not SERVER_TIME.fullmatch(value):
+        raise ValueError(f"{context}.{name} must be an RFC 3339 time in whole seconds")
+    # Python 3.9's fromisoformat does not accept a `Z` suffix.
+    return datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+
+
+def commit_sha(value: object, context: str) -> str:
+    """Read a full lowercase commit ID."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise ValueError(f"{context} must be a commit SHA")
+    return value
+
+
+def changed_paths(opener: OpenerDirector, base_url: str, token: str, repo: str, number: int) -> list[str]:
+    """List every path the PR changes, including the old path of a rename."""
+    files = complete_list(
+        opener, base_url, token, f"repos/{repo}/pulls/{number}/files?limit=50", identity=changed_file_path,
+    )
+    paths: list[str] = []
+    for item in files:
+        paths.append(string_field(item, "filename", "changed file"))
+        previous = item.get("previous_filename")
+        if previous is not None and previous != "":
+            if not isinstance(previous, str):
+                raise ValueError("changed file.previous_filename must be a string")
+            paths.append(previous)
+    return paths
+
+
+def newest_candidate_task(opener: OpenerDirector, base_url: str, token: str, repo: str,
+                          head: str) -> dict[str, object] | None:
+    """Find the newest candidate-merge task Forgejo created for this head.
+
+    `actions/tasks` lists the repository's job tasks newest first (`id` DESC),
+    as `{"workflow_runs": [...], "total_count": n}`. Rerunning a job creates a
+    new task, so the first match is the run that counts. A match beyond
+    MAX_LIST_PAGES pages reads as missing.
+    """
+    previous_id: int | None = None
+    for page in range(1, MAX_LIST_PAGES + 1):
+        response = object_fields(
+            api_request(opener, base_url, token, f"repos/{repo}/actions/tasks?limit=50&page={page}"),
+            "Forgejo task page",
+        )
+        entries = list_items(response.get("workflow_runs"), "Forgejo task page.workflow_runs")
+        total = response.get("total_count")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise ValueError("Forgejo task page.total_count must be a count")
+        if len(entries) > 50:
+            raise ValueError("Forgejo returned an invalid task page")
+        for entry in entries:
+            task = object_fields(entry, "Forgejo task")
+            task_id = positive_id(task.get("id"), "Forgejo task.id")
+            # A new task shifts older ones down a page, so one may repeat. An
+            # oldest-first order would make the first match the oldest run.
+            if previous_id is not None and task_id > previous_id:
+                raise ValueError("Forgejo did not list tasks newest first")
+            previous_id = task_id
+            identity = (task.get("head_sha"), task.get("name"), task.get("event"), task.get("workflow_id"))
+            if identity == (head, CANDIDATE_JOB, "pull_request", CANDIDATE_WORKFLOW):
+                return task
+        if not entries or page * 50 >= total:
+            return None
+    return None
+
+
+def pushed_tip(content: object) -> str | None:
+    """Read the pushed tip from a push activity's content.
+
+    A branch push stores the JSON of Forgejo's PushCommits, whose `HeadCommit`
+    is the new tip. Creating a branch also writes an activity with empty
+    content, which names no tip.
+    """
+    if content == "":
+        return None
+    if not isinstance(content, str):
+        raise ValueError("Forgejo push activity.content must be a string")
+    push = object_fields(json.loads(content), "Forgejo push activity content")
+    head = object_fields(push.get("HeadCommit"), "Forgejo push activity HeadCommit")
+    return commit_sha(head.get("Sha1"), "Forgejo push activity HeadCommit.Sha1")
+
+
+def newest_base_push(opener: OpenerDirector, base_url: str, token: str, repo: str,
+                     base: str) -> tuple[str | None, datetime] | None:
+    """Find the newest push to `base` and when Forgejo recorded it.
+
+    The repository's activity feed lists activities newest first (`created`
+    DESC) with an X-Total-Count header. A branch push is a `commit_repo`
+    activity whose `ref_name` is the full ref. Running out of pages reads as
+    no push.
+    """
+    ref = f"refs/heads/{base}"
+    previous: datetime | None = None
+    for page in range(1, MAX_LIST_PAGES + 1):
+        batch, total = api_request(
+            opener, base_url, token, f"repos/{repo}/activities/feeds?limit=50&page={page}", with_total=True,
+        )
+        entries = list_items(batch, "Forgejo activity page")
+        if len(entries) > 50:
+            raise ValueError("Forgejo returned an invalid activity page")
+        for entry in entries:
+            activity = object_fields(entry, "Forgejo activity")
+            created = server_time(activity, "created", "Forgejo activity")
+            if previous is not None and created > previous:
+                raise ValueError("Forgejo did not list activities newest first")
+            previous = created
+            if activity.get("op_type") == "commit_repo" and activity.get("ref_name") == ref:
+                return pushed_tip(activity.get("content")), created
+        if not entries or page * 50 >= total:
+            return None
+    return None
+
+
+def branch_tip(opener: OpenerDirector, base_url: str, token: str, repo: str, branch: str) -> str:
+    """Read a branch's current tip."""
+    fields = object_fields(
+        api_request(opener, base_url, token, f"repos/{repo}/branches/{quote(branch, safe='')}"), "branch",
+    )
+    if fields.get("name") != branch:
+        raise ValueError("Forgejo returned another branch")
+    commit = object_fields(fields.get("commit"), "branch.commit")
+    return commit_sha(commit.get("id"), "branch.commit.id")
+
+
+def candidate_verdict(opener: OpenerDirector, base_url: str, token: str, repo: str, number: int,
+                      target: PrStatusTarget) -> CandidateVerdict:
+    """Decide whether CI passed on this head merged with its base's current tip.
+
+    Only records Forgejo writes count: the job's task and the activity feed. A
+    step can post any commit status, so none is read. No commit date is
+    compared, since a rebased or fast-forwarded tip can carry an older one.
+    """
+    base = target.base_ref
+    if any(path.startswith(HUMAN_ROUTED_PATHS) for path in changed_paths(opener, base_url, token, repo, number)):
+        return CandidateVerdict("pending", "workflow change needs a blinker's eyes")
+    task = newest_candidate_task(opener, base_url, token, repo, target.head_sha)
+    if task is None or task.get("status") != "success":
+        return CandidateVerdict("pending", "candidate merge has not passed at this head")
+    tested_at = server_time(task, "created_at", "candidate task")
+    push = newest_base_push(opener, base_url, token, repo, base)
+    # Reading the tip after the feed turns a push during the scan into a mismatch.
+    tip = branch_tip(opener, base_url, token, repo, base)
+    # The job fetches the base after Forgejo creates its task. A task created
+    # after the push that made the current tip therefore merged that tip.
+    if push is None or push[0] != tip or not tested_at > push[1]:
+        return CandidateVerdict("pending", f"candidate merge is behind {base}; re-run the PR's CI")
+    return CandidateVerdict("success", f"tested merged with {base} at {tip[:8]}", tip)
+
+
+def revoke_candidate(opener: OpenerDirector, base_url: str, token: str, repo: str,
+                     target: PrStatusTarget) -> None:
+    """Mark the candidate merge pending before any evidence is read."""
+    api_request(
+        opener, base_url, token, f"repos/{repo}/statuses/{quote(target.head_sha)}",
+        {"state": "pending", "context": CANDIDATE_CONTEXT, "description": "Checking candidate merge evidence",
+         "target_url": target.html_url},
+    )
+
+
+def check_candidate(opener: OpenerDirector, base_url: str, token: str, repo: str, number: int,
+                    target: PrStatusTarget) -> None:
+    """Publish the candidate-merge status, which revoke_candidate made pending."""
+    status_path = f"repos/{repo}/statuses/{quote(target.head_sha)}"
+    try:
+        verdict = candidate_verdict(opener, base_url, token, repo, number, target)
+        try:
+            api_request(
+                opener, base_url, token, status_path,
+                {"state": verdict.state, "context": CANDIDATE_CONTEXT, "description": verdict.description,
+                 "target_url": target.html_url},
+            )
+            if verdict.state == "success" and branch_tip(opener, base_url, token, repo, target.base_ref) != verdict.base_tip:
+                raise ValueError(f"{target.base_ref} moved after candidate status write")
+        except Exception:
+            if verdict.state == "success":
+                retract_success(
+                    opener, base_url, token, status_path,
+                    {"state": "pending", "context": CANDIDATE_CONTEXT,
+                     "description": "Candidate merge changed after status write; rerun", "target_url": target.html_url},
+                )
+            raise
+    except Exception as error:
+        raise CandidateCheckError(str(error) or type(error).__name__) from error
+    print(f"{CANDIDATE_CONTEXT}: {verdict.state}: {verdict.description}")
+
+
 def check_pr(opener: OpenerDirector, base_url: str, token: str, repo: str,
              number: int, event: PullEvent | None = None,
              on_target: Callable[[PrStatusTarget], None] | None = None) -> int:
@@ -477,6 +720,7 @@ def check_pr(opener: OpenerDirector, base_url: str, token: str, repo: str,
         opener, base_url, token, status_path,
         {"state": "pending", "context": CONTEXT, "description": "Checking current six-lens review", "target_url": target.html_url},
     )
+    revoke_candidate(opener, base_url, token, repo, target)
     evaluated_pr = parse_evaluation_pr(target)
     selection = official_reviewers(opener, base_url, token, repo, number, target.head_sha)
     error, target_url = evaluate(evaluated_pr, selection.approvals, selection.blockers)
@@ -507,18 +751,13 @@ def check_pr(opener: OpenerDirector, base_url: str, token: str, repo: str,
                 raise ValueError("review changed after status write")
     except Exception:
         if state == "success":
-            for attempt in range(3):
-                try:
-                    api_request(
-                        opener, base_url, token, status_path,
-                        {"state": "pending", "context": CONTEXT, "description": "Review changed after status write; rerun", "target_url": target.html_url},
-                    )
-                    break
-                except Exception:
-                    if attempt == 2:
-                        raise
+            retract_success(
+                opener, base_url, token, status_path,
+                {"state": "pending", "context": CONTEXT, "description": "Review changed after status write; rerun", "target_url": target.html_url},
+            )
         raise
     print(f"{CONTEXT}: {state}: {description}")
+    check_candidate(opener, base_url, token, repo, number, target)
     return 0
 
 
@@ -541,6 +780,7 @@ def check_dispatch(opener: OpenerDirector, base_url: str, repo: str, event: Pull
         return check_pr(opener, base_url, token, repo, event.number, event, on_target=targets.append)
     except Exception as error:
         reason = str(error) or type(error).__name__
+        context = CANDIDATE_CONTEXT if isinstance(error, CandidateCheckError) else CONTEXT
     print(annotation("error", f"Receipt check for PR #{event.number} failed: {reason}"), flush=True)
     if not targets:
         print(f"PR #{event.number} head is unknown, so no status was posted; post a PR comment to rerun")
@@ -549,13 +789,13 @@ def check_dispatch(opener: OpenerDirector, base_url: str, repo: str, event: Pull
     try:
         api_request(
             opener, base_url, token, f"repos/{repo}/statuses/{quote(target.head_sha)}",
-            {"state": "error", "context": CONTEXT, "description": f"Rerun with a PR comment. Check errored: {reason}"[:140],
+            {"state": "error", "context": context, "description": f"Rerun with a PR comment. Check errored: {reason}"[:140],
              "target_url": target.html_url},
         )
     except Exception as error:
         print(annotation("error", f"Could not mark {target.head_sha} as errored: {error}"), flush=True)
         return 0
-    print(f"{CONTEXT}: error on {target.head_sha}")
+    print(f"{context}: error on {target.head_sha}")
     return 0
 
 
@@ -586,7 +826,7 @@ def main() -> int:
             number: int | None = None
             try:
                 base = object_fields(pull.get("base"), "pull list item.base")
-                if string_field(base, "ref", "pull list item.base") == "main":
+                if string_field(base, "ref", "pull list item.base") == event.branch:
                     number = positive_id(pull.get("number"), "pull list item.number")
                     check_pr(opener, base_url, token, repo, number)
             except Exception as error:

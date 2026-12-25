@@ -1028,13 +1028,21 @@ async fn binding_server(
     tokio::sync::watch::Receiver<Option<EndpointId>>,
 ) {
     let (binding_tx, binding_rx) = tokio::sync::watch::channel(None);
-    let server = crate::mcp::server::DioneServer::new(
+    let connection = crate::harness::HarnessConnection::codex(queue.clone(), binding_tx);
+    (server_for(path, connection).await, binding_rx)
+}
+
+async fn server_for(
+    path: &Utf8Path,
+    connection: crate::harness::HarnessConnection,
+) -> crate::mcp::server::DioneServer {
+    crate::mcp::server::DioneServer::new(
         crate::state::new_state(),
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(path))),
         Arc::new(serenity::http::Http::new("fake")),
         path.to_owned(),
         crate::tracing_channel::TraceLevelController::noop(),
-        crate::harness::HarnessConnection::codex(queue.clone(), binding_tx),
+        connection,
         Arc::new(crate::no_rly::consent::ConsentGate::new(path)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),
         crate::core::ModuleInstanceId::new(
@@ -1044,8 +1052,7 @@ async fn binding_server(
         None,
     )
     .await
-    .expect("Discord reply registration");
-    (server, binding_rx)
+    .expect("Discord reply registration")
 }
 
 async fn dispatch_binding(
@@ -1058,6 +1065,166 @@ async fn dispatch_binding(
         json!({ "thread_id": thread_id }),
     )
     .await
+}
+
+fn open_queue(path: &Utf8Path) -> CodexEventQueue {
+    CodexEventQueue::load(
+        path,
+        crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap()
+}
+
+async fn session_start(
+    server: &crate::mcp::server::DioneServer,
+    session_id: &str,
+) -> Result<Value, String> {
+    crate::mcp::dispatch::call_tool(
+        server,
+        "bind_codex_session_start",
+        json!({ "session_id": session_id }),
+    )
+    .await
+    .map(tool_result)
+}
+
+/// #642: the hook never moves the binding away from another session.
+#[tokio::test]
+async fn the_start_hook_binds_only_when_no_other_session_is_bound() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = open_queue(&path);
+    let (server, binding_rx) = binding_server(&path, &queue).await;
+    let bound = || {
+        binding_rx
+            .borrow()
+            .as_ref()
+            .map(|endpoint| endpoint.as_str().to_owned())
+    };
+
+    // A Codex that doesn't fill in the placeholder sends it as it stands.
+    for not_an_id in ["", "${session_id}", " thread-a"] {
+        session_start(&server, not_an_id).await.unwrap_err();
+        assert_eq!(bound(), None, "{not_an_id:?}");
+    }
+
+    for _ in 0..2 {
+        assert_eq!(session_start(&server, "thread-a").await, Ok(json!({})));
+        assert_eq!(bound().as_deref(), Some("thread-a"));
+    }
+
+    let refused = session_start(&server, "thread-b").await.unwrap_err();
+    assert!(refused.contains("bind_codex_thread"), "{refused}");
+    assert_eq!(bound().as_deref(), Some("thread-a"));
+    assert_eq!(
+        queue.test_snapshot().await.endpoint,
+        Some(EndpointId::new("thread-a").unwrap())
+    );
+
+    dispatch_binding(&server, "thread-b").await.unwrap();
+    session_start(&server, "thread-a").await.unwrap_err();
+    assert_eq!(bound().as_deref(), Some("thread-b"));
+}
+
+#[tokio::test]
+async fn of_two_sessions_starting_together_one_is_bound_and_the_other_refused() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = open_queue(&path);
+    let (server, binding_rx) = binding_server(&path, &queue).await;
+
+    let (a, b) = tokio::join!(
+        session_start(&server, "thread-a"),
+        session_start(&server, "thread-b"),
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let winner = if a.is_ok() { "thread-a" } else { "thread-b" };
+    assert_eq!(
+        binding_rx.borrow().as_ref().map(EndpointId::as_str),
+        Some(winner)
+    );
+}
+
+/// Codex parses the hook's text as one JSON object, so the notice that delivery
+/// is down goes inside it, after what the hook already had to say.
+#[tokio::test]
+async fn the_start_hook_answer_stays_one_object_while_delivery_is_down() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = open_queue(&path);
+    let live = crate::harness::LiveDelivery::default();
+    let (binding_tx, _binding_rx) = tokio::sync::watch::channel(None);
+    let connection = crate::harness::HarnessConnection::codex(queue.clone(), binding_tx)
+        .with_live_delivery(live.clone());
+    let server = server_for(&path, connection).await;
+    let _resident = queue.register_live_consumer().await.unwrap();
+    queue.enqueue(message("1", "too early")).await.unwrap();
+    live.failed(&std::io::Error::other("disk full"));
+
+    for early_events in [true, false] {
+        let response = crate::mcp::server::test_helpers::dispatch_request(
+            &server,
+            json!({
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "bind_codex_session_start",
+                    "arguments": { "session_id": "thread-a" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let content = response["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "{content:?}");
+        let output: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(output.as_object().unwrap().len(), 1);
+        let context = &output["hookSpecificOutput"];
+        assert_eq!(context["hookEventName"], "SessionStart");
+        let text = context["additionalContext"].as_str().unwrap();
+        assert!(text.contains("live delivery is down"), "{text}");
+        assert_eq!(text.contains("took in 1 event(s)"), early_events, "{text}");
+    }
+}
+
+/// An event that arrives before the hook stays behind, but not silently.
+#[tokio::test]
+async fn the_start_hook_reports_events_that_arrived_before_it() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = open_queue(&path);
+    let (server, _binding_rx) = binding_server(&path, &queue).await;
+    let resident = queue.register_live_consumer().await.unwrap();
+    queue.enqueue(message("1", "too early")).await.unwrap();
+    let status = queue.status().await;
+    assert_eq!((status.unbound, status.unassigned), (1, 0));
+
+    let output = session_start(&server, "thread-a").await.unwrap();
+    let context = &output["hookSpecificOutput"];
+    assert_eq!(context["hookEventName"], "SessionStart");
+    let text = context["additionalContext"].as_str().unwrap();
+    assert!(text.contains("took in 1 event(s)"), "{text}");
+    assert_eq!(session_start(&server, "thread-a").await, Ok(json!({})));
+
+    queue.enqueue(message("2", "in time")).await.unwrap();
+    let thread = CodexThreadId::parse("thread-a").unwrap();
+    let event = resident
+        .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.event["params"]["content"], "in time");
+    assert!(
+        resident
+            .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(queue.status().await.unbound, 1);
 }
 
 #[tokio::test]
@@ -2920,7 +3087,7 @@ async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key()
 }
 
 #[tokio::test]
-async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
+async fn live_enqueue_at_replay_capacity_forgets_the_oldest_receipt() {
     let dir = TempDir::new().unwrap();
     let queue = CodexEventQueue::load(
         &temp_path(&dir),
@@ -2957,33 +3124,13 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
             .await,
         Ok(Admission::Duplicate)
     ));
-    let before = std::fs::read(temp_path(&dir).join(INBOX_FILE_NAME)).unwrap();
     assert!(matches!(
         queue
             .enqueue_live(message("2", "new"), teams_key("activity-new"))
             .await,
-        Err(CodexQueueError {
-            kind: CodexQueueErrorKind::Durable(QueueError {
-                kind: QueueErrorKind::ReplayCapacity,
-                ..
-            })
-        })
+        Ok(Admission::Committed)
     ));
-    assert_eq!(
-        std::fs::read(temp_path(&dir).join(INBOX_FILE_NAME)).unwrap(),
-        before
-    );
-    assert_eq!(queue.status().await.queued, 0);
-    {
-        queue
-            .test_mutate_snapshot(|snapshot| {
-                let expired =
-                    Utc::now() - duration_delta(PROCESSED_TEAMS_RETENTION) - TimeDelta::seconds(1);
-                snapshot.acknowledged[0].acknowledged_at = expired;
-            })
-            .await;
-        write_fixture_snapshot(&queue, &temp_path(&dir)).await;
-    }
+    assert_eq!(queue.status().await.queued, 1);
     let path = temp_path(&dir);
     drop(resident);
     drop(queue);
@@ -2995,12 +3142,17 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
         )),
     )
     .unwrap();
-    assert!(matches!(
-        reloaded
-            .enqueue_live(message("2", "after expiry"), teams_key("activity-new"))
-            .await,
-        Ok(Admission::Committed)
-    ));
+    for known in ["activity-new", "activity-1"] {
+        assert!(
+            matches!(
+                reloaded
+                    .enqueue_live(message("3", "again"), teams_key(known))
+                    .await,
+                Ok(Admission::Duplicate)
+            ),
+            "{known}"
+        );
+    }
     let snapshot = reloaded.test_snapshot().await;
     assert_eq!(
         snapshot

@@ -158,6 +158,10 @@ impl AdmissionController {
             Some("attention brief missing, stale, or provider-ineligible")
         } else if !message.attachments.is_empty() {
             Some("attachment evidence unavailable")
+        } else if message.forwarded.is_some() {
+            Some("forwarded evidence unavailable")
+        } else if !message.embeds.is_empty() {
+            Some("embed evidence unavailable")
         } else {
             None
         };

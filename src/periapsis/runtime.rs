@@ -26,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::JoinSet,
@@ -225,10 +226,10 @@ impl PeriapsisVoice {
         tracing::info!(connection = id, ?reason, "Periapsis connection ended");
     }
 
-    async fn run_connection(
+    async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         id: u64,
-        mut socket: WebSocketStream<TcpStream>,
+        mut socket: WebSocketStream<S>,
         cancel: CancellationToken,
     ) -> Ending {
         let mut session = Session::new(self.config.clone(), Instant::now());
@@ -286,13 +287,14 @@ impl PeriapsisVoice {
                             // receives this turn's reply handle. Waiting on it
                             // would only end in the turn timeout. The voice
                             // contract never resends a turn, so this is a
-                            // misbehaving bridge.
+                            // misbehaving bridge. The inbox works, so the
+                            // body must not show `away`.
                             Ok(Admission::Duplicate) => {
                                 tracing::warn!(
                                     connection = id,
-                                    "Periapsis heard event was already admitted; the body shows away"
+                                    "Periapsis heard event was already admitted; the turn is refused as busy"
                                 );
-                                Input::AdmitRefused
+                                Input::AdmitDuplicate
                             }
                             Ok(
                                 admission @ (Admission::Committed
@@ -303,7 +305,7 @@ impl PeriapsisVoice {
                                 Input::Admitted
                             }
                             Err(error) => {
-                                tracing::warn!(connection = id, %error, "Periapsis heard event refused; the body shows away");
+                                tracing::warn!(connection = id, %error, "Periapsis heard event refused; the body shows away and the connection closes");
                                 Input::AdmitRefused
                             }
                         };
@@ -396,8 +398,8 @@ fn log_admission(connection: u64, admission: &Admission) {
 /// Sends one frame, bounded by `bound`. On any error the connection must
 /// end, and the error is how: a write cut off by the bound may leave half a
 /// frame on the wire.
-async fn send(
-    socket: &mut WebSocketStream<TcpStream>,
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
     frame: &FromEndpoint,
     bound: Duration,
 ) -> Result<(), Ending> {
@@ -410,7 +412,10 @@ async fn send(
 
 /// Starts the closing handshake, bounded by `bound`. The caller drops the
 /// socket afterwards whatever the outcome.
-async fn close(socket: &mut WebSocketStream<TcpStream>, bound: Duration) {
+async fn close<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    bound: Duration,
+) {
     let _ = timeout(bound, socket.close(None)).await;
 }
 
@@ -465,3 +470,7 @@ pub async fn run_listener(
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "contract_tests.rs"]
+mod contract_tests;

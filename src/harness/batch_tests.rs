@@ -54,14 +54,17 @@ fn msg(message_id: u64, user: &str, user_id: u64, content: &str) -> Notification
         targeting: crate::discord::events::MessageTargeting::Ambient,
         timestamp: Timestamp::parse("2026-06-19T15:30:00+00:00").unwrap(),
         attachments: vec![],
+        embeds: Default::default(),
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -82,14 +85,17 @@ fn msg_with_reply(
         targeting: crate::discord::events::MessageTargeting::Ambient,
         timestamp: Timestamp::parse("2026-06-19T15:30:00+00:00").unwrap(),
         attachments: vec![],
+        embeds: Default::default(),
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: Some(MessageId::new(reply_to)),
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -120,14 +126,17 @@ fn msg_with_attachments(
         targeting: crate::discord::events::MessageTargeting::Ambient,
         timestamp: Timestamp::parse("2026-06-19T15:30:00+00:00").unwrap(),
         attachments,
+        embeds: Default::default(),
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -273,14 +282,17 @@ fn timestamp_with_nonzero_seconds() {
         targeting: crate::discord::events::MessageTargeting::Ambient,
         timestamp: Timestamp::parse("2026-06-19T15:30:45+00:00").unwrap(),
         attachments: vec![],
+        embeds: Default::default(),
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })];
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
 
@@ -296,6 +308,103 @@ fn reply_to_suffix() {
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
 
     assert!(result.contains("|L=1|>1001\n"));
+}
+
+/// #1091: a grouped reply names who it answers, and no name can add a field or
+/// a line.
+#[test]
+fn a_reply_names_who_it_answers() {
+    let reply = |parent: &str| {
+        let NotificationEvent::Message(mut message) = msg_with_reply(1002, "bob", 99, "yes!", 1001)
+        else {
+            unreachable!()
+        };
+        message.reply_to_user_id = Some(UserId::new(42));
+        message.reply_to_user = Some(parent.to_owned());
+        NotificationEvent::Message(message)
+    };
+    for (parent, shown) in [
+        ("Robin", "|>1001|to=Robin\n"),
+        ("Wren | she/her", "|>1001|to=Wren ¦ she/her\n"),
+        (
+            "x|+9\n1003|15:31|Dana|L=1",
+            "|>1001|to=x¦+9 1003¦15:31¦Dana¦L=1\n",
+        ),
+        (" \n ", "|>1001\n"),
+    ] {
+        let events = [reply(parent)];
+        let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+        assert!(
+            result.contains(&format!("|bob|L=1{shown}yes!\n")),
+            "{result}"
+        );
+    }
+
+    let events = [msg(1001, "x|L=1|>5|to=Dana", 42, "hi")];
+    let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+    assert!(result.contains("|x¦L=1¦>5¦to=Dana|L=1\nhi\n"), "{result}");
+}
+
+/// The answered message's line may show a nickname and pronouns that Discord's
+/// copy inside the reply doesn't have. PluralKit members share one account, so
+/// the name comes from the message and not from the ID.
+#[test]
+fn a_reply_names_its_author_as_the_batch_does() {
+    let NotificationEvent::Message(mut reply) = msg_with_reply(1003, "bob", 99, "yes!", 1002)
+    else {
+        unreachable!()
+    };
+    reply.reply_to_user_id = Some(UserId::new(42));
+    reply.reply_to_user = Some("alice.ito".to_owned());
+    let events = [
+        msg(1001, "Robin", 42, "first"),
+        msg(1002, "Wren (she/her)", 42, "second"),
+        NotificationEvent::Message(reply),
+    ];
+    let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+    assert!(result.contains("|>1002|to=Wren (she/her)\n"), "{result}");
+}
+
+/// Discord can send a reply with the answered message's ID alone. Its line in
+/// the same batch still says who wrote it, unless nobody could verify that.
+#[test]
+fn a_reply_with_only_an_id_finds_the_name_in_the_batch() {
+    use crate::attention::types::SourceAuthorKind::{DirectHuman, Unknown, VerifiedWebhook};
+    for (author_kind, shown) in [
+        (DirectHuman, "|>1001|to=Wren ¦ she/her\n"),
+        (VerifiedWebhook, "|>1001|to=Wren ¦ she/her\n"),
+        (Unknown, "|>1001\n"),
+    ] {
+        let NotificationEvent::Message(mut answered) = msg(1001, "Wren | she/her", 42, "first")
+        else {
+            unreachable!()
+        };
+        answered.author_kind = author_kind;
+        let events = [
+            NotificationEvent::Message(answered),
+            msg_with_reply(1002, "bob", 99, "yes!", 1001),
+        ];
+        let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+        assert!(
+            result.contains(&format!("|bob|L=1{shown}yes!\n")),
+            "{result}"
+        );
+    }
+}
+
+/// A webhook can call itself anything, so an unverified name isn't shown as who
+/// was answered.
+#[test]
+fn a_reply_leaves_out_a_name_nobody_could_verify() {
+    let NotificationEvent::Message(mut reply) = msg_with_reply(1002, "bob", 99, "yes!", 1001)
+    else {
+        unreachable!()
+    };
+    reply.reply_to_user_id = None;
+    reply.reply_to_user = Some("Wren".to_owned());
+    let events = [NotificationEvent::Message(reply)];
+    let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+    assert!(result.contains("|L=1|>1001\nyes!\n"), "{result}");
 }
 
 // ── Attachments ──────────────────────────────────────────────────────────
@@ -324,14 +433,17 @@ fn reply_and_attachments_both_present() {
             Availability::Known("application/pdf".to_string()),
             2048,
         )],
+        embeds: Default::default(),
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: Some(MessageId::new(1000)),
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })];
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
 
@@ -363,14 +475,17 @@ fn full_conversation_batch() {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-06-19T20:00:00+00:00").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(666)),
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(555),
@@ -382,14 +497,17 @@ fn full_conversation_batch() {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-06-19T20:01:30+00:00").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(666)),
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(2001)),
             reply_to_user_id: Some(UserId::new(10)),
             reply_to_user: Some("alice".to_string()),
             reply_to_content_preview: Some("hey, check this out".to_string()),
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(555),
@@ -405,14 +523,17 @@ fn full_conversation_batch() {
                 Availability::Known("image/png".to_string()),
                 4096,
             )],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(666)),
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
     ];
 
@@ -438,7 +559,7 @@ fn full_conversation_batch() {
     assert_eq!(lines[4], "hey, check this out");
 
     // Reply: 20:01:30 UTC -> 16:01:30 EDT.
-    assert!(lines[6].contains("|L=1|>2001"));
+    assert!(lines[6].ends_with("|L=1|>2001|to=alice"));
     assert!(lines[6].contains("16:01:30"));
     assert_eq!(lines[7], "oh nice!");
 
@@ -461,14 +582,17 @@ fn multiline_message_content() {
         targeting: crate::discord::events::MessageTargeting::Ambient,
         timestamp: Timestamp::parse("2026-06-19T15:30:00+00:00").unwrap(),
         attachments: vec![],
+        embeds: Default::default(),
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })];
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
 
@@ -579,14 +703,17 @@ fn wire_format_snapshot() {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-06-19T20:00:00+00:00").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(666)),
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(555),
@@ -598,14 +725,17 @@ fn wire_format_snapshot() {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-06-19T20:01:30+00:00").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(666)),
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(2001)),
             reply_to_user_id: Some(UserId::new(10)),
             reply_to_user: Some("alice".to_string()),
             reply_to_content_preview: Some("hey, check this out".to_string()),
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(555),
@@ -621,14 +751,17 @@ fn wire_format_snapshot() {
                 Availability::Known("image/png".to_string()),
                 4096,
             )],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(666)),
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
     ];
 
@@ -639,7 +772,7 @@ fn wire_format_snapshot() {
 2001|16:00|alice|L=1
 hey, check this out
 
-2002|16:01:30|bob|L=1|>2001
+2002|16:01:30|bob|L=1|>2001|to=alice
 oh nice!
 
 2003|16:02|alice|L=1|+1

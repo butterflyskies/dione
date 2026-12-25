@@ -12,6 +12,7 @@
 
 mod event;
 mod identities;
+mod plugin;
 pub mod runtime;
 mod session;
 mod settings;
@@ -22,10 +23,11 @@ pub use identities::{
     BodyName, ConversationId, HandleMintError, IdentityError, IdentityErrorKind, IdentityKind,
     ReplyHandle, TurnNumber,
 };
+pub(crate) use plugin::plugin;
 pub use runtime::{PeriapsisVoice, SaidTurn};
 pub use session::{SayRefusal, TurnTimeout, TurnTimeoutError};
 pub use settings::{
-    BlankConstructName, ConstructName, MAX_TIMEOUT_NOTICE_BYTES, PeriapsisSettings, TimeoutNotice,
-    TimeoutNoticeError,
+    BlankConstructName, ConstructName, MAX_TIMEOUT_NOTICE_BYTES, PeriapsisConfig,
+    PeriapsisConfigError, PeriapsisSettings, TimeoutNotice, TimeoutNoticeError,
 };
 pub use tools::mcp_tools;

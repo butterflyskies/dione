@@ -8,10 +8,9 @@ use super::{
     BodyName, ReplyHandle,
     wire::{Closing, Heard},
 };
-use crate::delivery::{
-    InboxEvent, InboxEventError, InboxMeta, MetaValue, PeriapsisEventKind, ProviderEventKey,
-};
+use crate::delivery::{InboxEvent, InboxEventError, InboxMeta, MetaValue, ProviderEventKey};
 use chrono::{DateTime, Utc};
+use serde_json::{Map, Value};
 
 /// How the bridge closed a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,13 +20,6 @@ pub(crate) enum ClosingKind {
 }
 
 impl ClosingKind {
-    fn event_kind(self) -> PeriapsisEventKind {
-        match self {
-            Self::Played => PeriapsisEventKind::Played,
-            Self::Interrupted => PeriapsisEventKind::Interrupted,
-        }
-    }
-
     fn name(self) -> &'static str {
         match self {
             Self::Played => "played",
@@ -71,6 +63,26 @@ fn base_meta(
     Ok(meta)
 }
 
+/// The identity one frame of one turn is stored under. Core compares it without
+/// reading it, so these argument types are the check on it.
+fn event_key(
+    body: &BodyName,
+    conversation: &super::ConversationId,
+    turn: super::TurnNumber,
+    kind: &str,
+) -> ProviderEventKey {
+    let id = [
+        ("body", Value::from(body.as_str())),
+        ("conversation", conversation.as_str().into()),
+        ("turn", turn.get().into()),
+        ("kind", kind.into()),
+    ];
+    ProviderEventKey::Plugin {
+        provider: "periapsis".to_owned(),
+        id: Map::from_iter(id.map(|(name, value)| (name.to_owned(), value))),
+    }
+}
+
 /// The event that opens a turn. It carries the turn's reply handle and the
 /// time the handle expires.
 pub(crate) fn heard_event(
@@ -89,12 +101,7 @@ pub(crate) fn heard_event(
     )?;
     meta.insert("expires_at", expires_at.to_rfc3339())?;
     InboxEvent::new(
-        ProviderEventKey::Periapsis {
-            body: body.clone(),
-            conversation: heard.conversation,
-            turn: heard.turn,
-            kind: PeriapsisEventKind::Heard,
-        },
+        event_key(body, &heard.conversation, heard.turn, "heard"),
         heard.text,
         meta,
     )
@@ -128,12 +135,7 @@ pub(crate) fn closing_event(
         }
     };
     InboxEvent::new(
-        ProviderEventKey::Periapsis {
-            body: body.clone(),
-            conversation: closing.conversation,
-            turn: closing.turn,
-            kind: kind.event_kind(),
-        },
+        event_key(body, &closing.conversation, closing.turn, kind.name()),
         content,
         meta,
     )
@@ -144,6 +146,7 @@ mod tests {
     use super::*;
     use crate::{delivery::MAX_CONTENT_BYTES, periapsis::TurnNumber};
     use serde_json::{Value, json};
+    use std::collections::HashSet;
 
     fn body() -> BodyName {
         "test-body".parse().unwrap()
@@ -311,6 +314,28 @@ mod tests {
         assert_eq!(played_meta.get("expires_at"), None);
         let heard_meta = serde_json::to_value(opened.meta()).unwrap();
         assert_eq!(heard_meta["reply_handle"], json!(handle.as_str()));
+    }
+
+    /// The inbox drops an event whose key it already holds, so no two frames
+    /// of a conversation may share one.
+    #[test]
+    fn each_frame_of_each_turn_has_its_own_key() {
+        let handle = ReplyHandle::generate().unwrap();
+        let mut keys = HashSet::new();
+        for number in [3, 4] {
+            let turn = TurnNumber::new(number).unwrap();
+            let frame = Heard { turn, ..heard() };
+            let opened = heard_event(&body(), frame, &handle, Utc::now()).unwrap();
+            assert!(keys.insert(opened.key().clone()));
+            for kind in [ClosingKind::Played, ClosingKind::Interrupted] {
+                let frame = Closing {
+                    turn,
+                    ..closing("")
+                };
+                let closed = closing_event(&body(), frame, kind, TurnEnding::InTime).unwrap();
+                assert!(keys.insert(closed.key().clone()), "{kind:?}");
+            }
+        }
     }
 
     #[test]

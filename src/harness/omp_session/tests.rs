@@ -113,6 +113,50 @@ async fn paused_bind(
     (task, release)
 }
 
+async fn wait_for_live(live: &LiveDelivery, state: &str) {
+    timeout(Duration::from_secs(5), async {
+        while live.status()["state"] != state {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("live delivery never became {state}: {}", live.status()));
+}
+
+/// #657: neither an earlier success nor an earlier failure is reported once the
+/// session is unbound, because nothing is tried any more.
+#[tokio::test]
+async fn live_delivery_is_unbound_once_the_binding_is_gone() {
+    let directory = TempDir::new().unwrap();
+    let session = OmpSession::open(&path(&directory)).await.unwrap();
+    let queue = session.queue.clone();
+    let live = session.live_delivery();
+    let control = session.control();
+    let running = session.start(
+        ProtocolOutput::new(tokio::io::sink()),
+        CancellationToken::new(),
+    );
+    // The last failure revokes the binding but keeps it recoverable, until the
+    // session names it to disconnect.
+    for failure in [
+        None,
+        Some(PersistFailure::BeforeWrite),
+        Some(PersistFailure::AfterRename),
+    ] {
+        let binding = ready(&control, "saved-one").await;
+        wait_for_live(&live, "running").await;
+        if failure.is_some() {
+            queue.test_set_persist_failure(failure).await;
+            wait_for_live(&live, "retrying").await;
+            queue.test_set_persist_failure(None).await;
+        }
+        control.disconnect(Some(binding.binding_id)).await.unwrap();
+        assert_eq!(live.status(), json!({ "state": "unbound" }));
+        assert_eq!(live.notice(), None);
+    }
+    running.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn duplicate_survives_disconnect_and_restart_without_admitting_fresh_events() {
     let directory = TempDir::new().unwrap();
@@ -1155,14 +1199,6 @@ async fn every_omp_admission_result_keeps_its_kind_and_cause() {
             InboxErrorKind::Storage,
         ),
         (
-            queue(QueueErrorKind::DurabilityUncertain(io())),
-            InboxErrorKind::Storage,
-        ),
-        (
-            queue(QueueErrorKind::CompletionUnknown(joined().await)),
-            InboxErrorKind::Storage,
-        ),
-        (
             queue(QueueErrorKind::InvalidStorageLayout),
             InboxErrorKind::Storage,
         ),
@@ -1216,4 +1252,159 @@ async fn omp_inbox_refuses_unbound_and_closed_sessions_as_unavailable() {
             kind: OmpSessionErrorKind::Unavailable
         })
     ));
+}
+
+/// The extension acknowledges a Teams event once its receipt is saved, and
+/// never a plugin's or a CI notice, so those must leave the inbox once written.
+#[tokio::test]
+async fn a_plugins_event_and_a_ci_notice_leave_the_inbox_once_written_and_a_teams_event_waits() {
+    let directory = TempDir::new().unwrap();
+    let session = OmpSession::open(&path(&directory)).await.unwrap();
+    let admission = session.admission();
+    let control = session.control();
+    let queue = session.queue.clone();
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let running = session.start(ProtocolOutput::new(writer), CancellationToken::new());
+    let mut lines = BufReader::new(reader).lines();
+    ready(&control, "saved-one").await;
+    let plugin: InboxEvent = serde_json::from_value(json!({
+        "key": { "provider": "not_installed", "id": { "number": 1 } },
+        "content": "words from a plugin",
+        "meta": { "provider": "not_installed" }
+    }))
+    .unwrap();
+    let ci: InboxEvent = serde_json::from_value(json!({
+        "key": { "provider": "forgejo_ci", "id": {
+            "scope": "a".repeat(64),
+            "request": "a68e0022-3afe-414b-9e02-e5c7e9fad701"
+        } },
+        "content": "a selected job finished",
+        "meta": { "provider": "forgejo_ci" }
+    }))
+    .unwrap();
+    admission.enqueue(plugin).await.unwrap();
+    admission.enqueue(ci).await.unwrap();
+    admission.enqueue(event("teams")).await.unwrap();
+    for content in [
+        "words from a plugin",
+        "a selected job finished",
+        "external conversation",
+    ] {
+        let line = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["params"]["content"], content);
+    }
+    let pending = queue.test_snapshot().await.entries;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].payload, event("teams"));
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_ambiguous_queue_errors_never_flatten_into_precommit_refusals() {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let lost = task.await.unwrap_err();
+    for kind in [
+        crate::durable::QueueErrorKind::DurabilityUncertain(std::io::Error::other(
+            "synthetic sync fault",
+        )),
+        crate::durable::QueueErrorKind::CompletionUnknown(lost),
+    ] {
+        let visible = matches!(
+            &kind,
+            crate::durable::QueueErrorKind::DurabilityUncertain(_)
+        );
+        let error = crate::durable::QueueError::new("synthetic admission boundary", kind);
+        let result = admission(Err(OmpSessionError::from(error)));
+        let cause = match result {
+            Ok(Admission::CommittedDurabilityUncertain(cause)) if visible => cause,
+            Ok(Admission::CompletionUnknown(cause)) if !visible => cause,
+            other => panic!("ambiguous admission flattened: {other:?}"),
+        };
+        assert!(cause.downcast_ref::<OmpSessionError>().is_some());
+    }
+}
+
+#[tokio::test]
+async fn admission_distinguishes_real_renewal_faults_from_enqueue_ambiguity() {
+    for mode in 0..4 {
+        let directory = TempDir::new().unwrap();
+        let session = OmpSession::open(&path(&directory)).await.unwrap();
+        let queue = session.queue.clone();
+        let control = session.control();
+        let running = session.start(
+            ProtocolOutput::new(tokio::io::sink()),
+            CancellationToken::new(),
+        );
+        ready(&control, "saved-fault-boundary").await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (controls, received) = oneshot::channel();
+        let pause = Pause {
+            lose_response: true,
+            controls,
+        };
+        let fault = match mode {
+            0 => AdmissionFault::RenewPersist,
+            1 => AdmissionFault::RenewLost(pause),
+            2 => AdmissionFault::EnqueuePersist,
+            3 => AdmissionFault::EnqueueLost(pause),
+            _ => unreachable!(),
+        };
+        let sender = control.sender.clone();
+        let counted = attempts.clone();
+        let operation = tokio::spawn(async move {
+            request(&sender, |reply| {
+                Command::FaultedAdmit(Box::new(event("fault-boundary")), fault, counted, reply)
+            })
+            .await
+        });
+        if mode == 1 || mode == 3 {
+            let (entered, proceed) = timeout(Duration::from_secs(5), received)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            proceed.send(()).unwrap();
+        }
+        let result = admission(
+            timeout(Duration::from_secs(5), operation)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if mode < 2 {
+            let refused = result.unwrap_err();
+            assert_eq!(refused.kind, crate::delivery::InboxErrorKind::Storage);
+            let cause = refused.source.downcast_ref::<OmpSessionError>().unwrap();
+            let OmpSessionErrorKind::BeforeEnqueue(inner) = &cause.kind else {
+                panic!("lost pre-enqueue provenance: {cause:?}")
+            };
+            assert!(matches!(&inner.kind, OmpSessionErrorKind::Queue(error)
+                if matches!(&error.kind, QueueErrorKind::DurabilityUncertain(_)) == (mode == 0)
+                && matches!(&error.kind, QueueErrorKind::CompletionUnknown(_)) == (mode == 1)));
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+            assert!(queue.test_snapshot().await.entries.is_empty());
+        } else {
+            match result.unwrap() {
+                Admission::CommittedDurabilityUncertain(cause) if mode == 2 => {
+                    assert!(cause.downcast_ref::<crate::durable::QueueError>().is_some())
+                }
+                Admission::CompletionUnknown(cause) if mode == 3 => {
+                    assert!(cause.downcast_ref::<tokio::task::JoinError>().is_some())
+                }
+                other => panic!("enqueue ambiguity lost: {other:?}"),
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(queue.test_snapshot().await.entries.len(), 1);
+        }
+        running.shutdown().await.unwrap();
+    }
 }

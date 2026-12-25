@@ -8,14 +8,21 @@ use crate::{
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
-use tokio::task::JoinHandle;
+use std::{
+    pin::Pin,
+    sync::atomic::AtomicBool,
+    task::{Context, Poll, ready},
+};
+use tokio::{
+    io::{DuplexStream, ReadBuf},
+    task::JoinHandle,
+};
 use tokio_tungstenite::{
-    client_async,
+    accept_async, client_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue},
 };
 
-const TOKEN: &str = "test-body-token";
+pub(super) const TOKEN: &str = "test-body-token";
 const CONVERSATION: &str = "00000000-0000-4000-8000-000000000001";
 
 struct RecordingSink {
@@ -45,7 +52,7 @@ fn no_seat() -> Result<Admission, InboxError> {
 
 /// Commits the first admission and reports every later one as a duplicate,
 /// as the inbox does for a resent `heard` with the same key. Only
-/// `a_resent_heard_the_inbox_already_holds_is_answered_away_and_done` uses it.
+/// `a_resent_heard_the_inbox_already_holds_is_answered_busy` uses it.
 fn committed_then_duplicate() -> Result<Admission, InboxError> {
     static ADMITTED: AtomicBool = AtomicBool::new(false);
     if ADMITTED.swap(true, Ordering::SeqCst) {
@@ -55,7 +62,7 @@ fn committed_then_duplicate() -> Result<Admission, InboxError> {
     }
 }
 
-fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSettings {
+pub(super) fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSettings {
     PeriapsisSettings {
         body: "test-body".parse().unwrap(),
         construct: ConstructName::new("TestConstruct").unwrap(),
@@ -64,10 +71,10 @@ fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSetting
     }
 }
 
-struct Endpoint {
-    voice: Arc<PeriapsisVoice>,
+pub(super) struct Endpoint {
+    pub(super) voice: Arc<PeriapsisVoice>,
     address: SocketAddr,
-    events: mpsc::UnboundedReceiver<InboxEvent>,
+    pub(super) events: mpsc::UnboundedReceiver<InboxEvent>,
     cancel: CancellationToken,
     server: JoinHandle<()>,
 }
@@ -88,6 +95,16 @@ impl Endpoint {
     ) -> Self {
         let (events, received) = mpsc::unbounded_channel();
         let inbox = Inbox::new(RecordingSink { events, outcome });
+        Self::serving(settings, inbox, received, write_timeout).await
+    }
+
+    /// An endpoint over `inbox`, whose admitted events arrive on `received`.
+    pub(super) async fn serving(
+        settings: PeriapsisSettings,
+        inbox: Inbox,
+        received: mpsc::UnboundedReceiver<InboxEvent>,
+        write_timeout: Duration,
+    ) -> Self {
         let mut voice = PeriapsisVoice::new(settings, &SecretString::from(TOKEN.to_owned()), inbox);
         voice.write_timeout = write_timeout;
         let voice = Arc::new(voice);
@@ -104,7 +121,7 @@ impl Endpoint {
         }
     }
 
-    async fn connect(&self, authorization: Option<&str>) -> WebSocketStream<TcpStream> {
+    pub(super) async fn connect(&self, authorization: Option<&str>) -> WebSocketStream<TcpStream> {
         let stream = TcpStream::connect(self.address).await.unwrap();
         self.handshake(stream, authorization).await
     }
@@ -130,7 +147,7 @@ impl Endpoint {
     }
 
     /// A connection past `hello`.
-    async fn ready(&self) -> WebSocketStream<TcpStream> {
+    pub(super) async fn ready(&self) -> WebSocketStream<TcpStream> {
         let socket = self.connect(Some(&format!("Bearer {TOKEN}"))).await;
         Self::hello(socket).await
     }
@@ -156,7 +173,7 @@ impl Endpoint {
             .unwrap()
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.cancel.cancel();
         timeout(Duration::from_secs(15), self.server)
             .await
@@ -165,11 +182,16 @@ impl Endpoint {
     }
 }
 
-async fn send_frame(socket: &mut WebSocketStream<TcpStream>, frame: Value) {
+pub(super) async fn send_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    frame: Value,
+) {
     socket.send(Message::Text(frame.to_string())).await.unwrap();
 }
 
-async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
+pub(super) async fn next_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Value {
     loop {
         match timeout(Duration::from_secs(15), socket.next())
             .await
@@ -185,7 +207,9 @@ async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
 }
 
 /// Waits until the endpoint closes the connection.
-async fn assert_closed(socket: &mut WebSocketStream<TcpStream>) {
+pub(super) async fn assert_closed<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) {
     loop {
         match timeout(Duration::from_secs(15), socket.next())
             .await
@@ -460,22 +484,23 @@ async fn an_empty_notice_times_out_with_done_alone() {
 }
 
 #[tokio::test]
-async fn a_heard_no_seat_takes_is_answered_away_and_done() {
+async fn a_heard_no_seat_takes_is_answered_away_and_done_then_closed() {
     let mut endpoint = Endpoint::start(settings(60, None), no_seat).await;
     let mut socket = endpoint.ready().await;
     send_frame(&mut socket, heard(1)).await;
     let handle = handle_of(&endpoint.next_event().await);
     assert_eq!(next_frame(&mut socket).await, state("away", 1));
     assert_eq!(next_frame(&mut socket).await, done(1));
+    assert_closed(&mut socket).await;
     assert_eq!(
         endpoint.voice.say(&handle, "late").await,
-        Err(SayRefusal::TurnClosed)
+        Err(SayRefusal::NoConnection)
     );
     endpoint.stop().await;
 }
 
 #[tokio::test]
-async fn a_resent_heard_the_inbox_already_holds_is_answered_away_and_done() {
+async fn a_resent_heard_the_inbox_already_holds_is_answered_busy() {
     let mut endpoint = Endpoint::start(settings(60, None), committed_then_duplicate).await;
     let mut older = endpoint.ready().await;
     send_frame(&mut older, heard(1)).await;
@@ -485,8 +510,9 @@ async fn a_resent_heard_the_inbox_already_holds_is_answered_away_and_done() {
     assert_closed(&mut older).await;
     send_frame(&mut newer, heard(1)).await;
     let handle = handle_of(&endpoint.next_event().await);
-    assert_eq!(next_frame(&mut newer).await, state("away", 1));
+    assert_eq!(next_frame(&mut newer).await["code"], "busy");
     assert_eq!(next_frame(&mut newer).await, done(1));
+    assert_eq!(next_frame(&mut newer).await, state("idle", 1));
     assert_eq!(
         endpoint.voice.say(&handle, "late").await,
         Err(SayRefusal::TurnClosed)
@@ -612,8 +638,10 @@ async fn a_bridge_that_stops_reading_cannot_park_a_say_or_shutdown() {
     let handle = handle_of(&endpoint.next_event().await);
     assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
     // From here the bridge stays connected and never reads again.
-    let large = "x".repeat(32 * 1024 * 1024);
-    let said = timeout(Duration::from_secs(5), endpoint.voice.say(&handle, &large))
+    let large = "x".repeat(16 * 1024 * 1024);
+    // Encoding the frame takes most of this on a busy machine (#1053). It stays
+    // under WRITE_TIMEOUT, so a write that ignores `bound` still fails here.
+    let said = timeout(Duration::from_secs(9), endpoint.voice.say(&handle, &large))
         .await
         .expect("a say to a bridge that stopped reading must not hang");
     assert!(said.is_err(), "{said:?}");
@@ -625,4 +653,129 @@ async fn a_bridge_that_stops_reading_cannot_park_a_say_or_shutdown() {
     );
     endpoint.stop().await;
     drop(socket);
+}
+
+/// A link to a bridge that fails every write after the one carrying a `say`.
+struct FailsAfterSay {
+    link: DuplexStream,
+    said: bool,
+}
+
+impl AsyncRead for FailsAfterSay {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.link).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for FailsAfterSay {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.said {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let written = ready!(Pin::new(&mut self.link).poll_write(context, bytes))?;
+        self.said = bytes[..written]
+            .windows(5)
+            .any(|window| window == br#""say""#);
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.link).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.link).poll_shutdown(context)
+    }
+}
+
+#[tokio::test]
+async fn an_answer_whose_say_went_out_before_a_failed_write_is_unknown_and_never_resent() {
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let (bridge_end, endpoint_end) = tokio::io::duplex(64 * 1024);
+    let (bridge, socket) = tokio::join!(
+        client_async("ws://voice/", bridge_end),
+        accept_async(FailsAfterSay {
+            link: endpoint_end,
+            said: false,
+        }),
+    );
+    let (mut bridge, socket) = (bridge.unwrap().0, socket.unwrap());
+    let voice = endpoint.voice.clone();
+    let connection = tokio::spawn(async move {
+        voice
+            .run_connection(u64::MAX, socket, CancellationToken::new())
+            .await
+    });
+    send_frame(
+        &mut bridge,
+        json!({"type": "hello", "protocol": 1, "body": "test-body"}),
+    )
+    .await;
+    assert_eq!(next_frame(&mut bridge).await["type"], "ready");
+    send_frame(&mut bridge, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut bridge).await, state("thinking", 1));
+
+    let answered = timeout(
+        Duration::from_secs(15),
+        endpoint.voice.say(&handle, "Once."),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answered, Err(SayRefusal::OutcomeUnknown));
+    assert_eq!(next_frame(&mut bridge).await["type"], "say");
+    assert_closed(&mut bridge).await;
+    timeout(Duration::from_secs(15), connection)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut next = endpoint.ready().await;
+    send_frame(&mut next, heard(2)).await;
+    endpoint.next_event().await;
+    // Nothing of the first answer comes before the new turn's state.
+    assert_eq!(next_frame(&mut next).await, state("thinking", 2));
+    assert_eq!(
+        endpoint.voice.say(&handle, "Once.").await,
+        Err(SayRefusal::UnknownHandle)
+    );
+    endpoint.stop().await;
+}
+
+/// The bridge drops its socket with no close frame while the turn waits.
+/// The endpoint has not yet read the bridge's FIN when the call arrives, so
+/// its `say` frame is written; the closed peer answers that data with a
+/// reset, and the `done` or `state idle` write after it fails.
+#[tokio::test]
+async fn a_bridge_lost_after_the_say_frame_leaves_the_outcome_unknown() {
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+    drop(socket);
+    assert_eq!(
+        timeout(
+            Duration::from_secs(5),
+            endpoint.voice.say(&handle, "Today I am on the forge.")
+        )
+        .await
+        .unwrap(),
+        Err(SayRefusal::OutcomeUnknown)
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), endpoint.voice.say(&handle, "again"))
+            .await
+            .unwrap(),
+        Err(SayRefusal::NoConnection)
+    );
+    endpoint.stop().await;
 }

@@ -3,11 +3,16 @@
 use super::*;
 use crate::{
     core::{MessageRef, delivery::Delivery},
+    discord::messaging::tests::fake_discord_http,
     mcp::{
         harness_wire::HarnessProtocol,
         tool_registry::{
             McpTool, RegisteredTool, RegistrationErrorKind, ToolCallError, ToolDefinition, ToolName,
         },
+    },
+    plugins::contain::{
+        self, Limits,
+        test_support::{looping, no_environment, no_inbox, serving, tool},
     },
     teams::{
         ReplyHandle,
@@ -19,10 +24,31 @@ use futures_util::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::AsyncWriteExt;
 
+/// Holds the lock on the process-wide config, which these tests change.
+fn scenario<F: std::future::Future<Output = ()>>(run: impl FnOnce() -> F) {
+    let _configuration = crate::config::config_cache_guard();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run());
+}
+
 struct FakeTool;
 impl McpTool for FakeTool {
     fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         Box::pin(async move { Ok(json!({"echo": arguments["message"]})) })
+    }
+}
+/// Panics after its first suspension, as a tool does midway through its work.
+struct PanickingTool;
+impl McpTool for PanickingTool {
+    fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            let absent = arguments["absent"].as_str().expect("tool panic sentinel");
+            Ok(json!({"absent": absent}))
+        })
     }
 }
 fn fake(name: &str, resident: bool) -> RegisteredTool {
@@ -555,6 +581,20 @@ async fn private_controls_require_transport_assigned_origin_and_remain_undiscove
 }
 
 #[tokio::test]
+async fn initialize_tells_the_seat_when_another_process_has_its_token() {
+    let initialize = json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{}});
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let alone = handle_request(&server, initialize.clone()).await.unwrap();
+    assert!(alone["result"].get("instructions").is_none());
+    let server = server.with_shared_token(true);
+    let shared = handle_request(&server, initialize).await.unwrap();
+    assert_eq!(
+        shared["result"]["instructions"],
+        crate::second_process::WARNING
+    );
+}
+
+#[tokio::test]
 async fn private_controls_are_unavailable_without_harness_capability() {
     let (_dir, server) = server(HarnessConnection::claude()).await;
     for name in PRIVATE_CONTROL_TOOLS {
@@ -772,6 +812,7 @@ mod slack_codex_tests;
 #[path = "slack_consent_tests.rs"]
 mod slack_consent_tests;
 
+#[cfg(feature = "periapsis")]
 #[path = "periapsis_say_tests.rs"]
 mod periapsis_say_tests;
 
@@ -900,6 +941,10 @@ async fn discord_query_registration_preserves_discovery_and_resident_authority()
         ("fetch_pins", json!(["channel_id"])),
         ("download_attachment", json!(["channel_id", "message_id"])),
         ("get_message", json!(["channel_id", "message_id"])),
+        (
+            "get_reactions",
+            json!(["channel_id", "message_id", "emoji"]),
+        ),
         ("search_messages", json!(["guild_id"])),
     ] {
         let found: Vec<_> = definitions
@@ -996,4 +1041,386 @@ async fn discord_management_registration_preserves_discovery_and_resident_author
         &server.module_tools,
         &json!({"method":"tools/list"})
     ));
+}
+
+#[tokio::test]
+async fn a_panicking_tool_returns_an_error_and_the_stdio_loop_serves_the_next_call() {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+    let (_dir, server) = server(harness).await;
+    let panicking = RegisteredTool::new(
+        ToolDefinition::new(
+            const { ToolName::fixed("panicking") },
+            "Test tool",
+            json!({"type":"object"}),
+        ),
+        Arc::new(PanickingTool),
+    );
+    let server = server
+        .with_module_tools(vec![fake("extension", false), panicking])
+        .unwrap();
+    let mut input = String::new();
+    for (id, name, message) in [
+        (1, "extension", "before"),
+        (2, "panicking", "during"),
+        (3, "extension", "after"),
+    ] {
+        let mut call = request(name, json!({"message": message}));
+        call["id"] = json!(id);
+        input.push_str(&format!("{call}\n"));
+    }
+    let (_events, receiver) = mpsc::channel(1);
+
+    let end = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            CancellationToken::new(),
+            StdioExitPolicy::ShutdownProcess,
+            input.as_bytes(),
+        ),
+    )
+    .await
+    .expect("the loop reads to the end of its input");
+    assert_eq!(end, StdioEnd::ClientClosed);
+
+    let mut lines = BufReader::new(reader).lines();
+    let mut responses = Vec::new();
+    for _ in 0..3 {
+        let line = lines.next_line().await.unwrap().unwrap();
+        responses.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    assert_eq!(
+        responses[0],
+        json!({"jsonrpc":"2.0", "id":1, "result":{"content":[{"type":"text","text":"{\"echo\":\"before\"}"}]}})
+    );
+    assert_eq!(responses[1]["id"], json!(2));
+    assert_eq!(responses[1]["error"]["code"], json!(-32000));
+    let message = responses[1]["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("tool panic sentinel"), "{message}");
+    assert_eq!(
+        responses[2],
+        json!({"jsonrpc":"2.0", "id":3, "result":{"content":[{"type":"text","text":"{\"echo\":\"after\"}"}]}})
+    );
+}
+
+/// Holds its thread without yielding, as a looping bug does.
+struct LoopingTool<F>(F);
+impl<F: Fn() + Send + Sync + 'static> McpTool for LoopingTool<F> {
+    fn call<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
+        Box::pin(async move {
+            (self.0)();
+            Ok(json!({}))
+        })
+    }
+}
+
+/// The tools of a plugin that has only `handler`, loaded as startup loads it.
+async fn plugin_tools(
+    name: &str,
+    handler: impl McpTool + 'static,
+    call: Duration,
+) -> Vec<RegisteredTool> {
+    let limits = Limits {
+        call,
+        ..Limits::DEFAULT
+    };
+    let plugin = serving("test", vec![tool(name, handler)]);
+    contain::load(plugin, no_inbox(), no_environment, limits)
+        .await
+        .unwrap()
+        .unwrap()
+        .tools
+}
+
+#[test]
+fn a_plugin_tool_that_never_returns_leaves_the_next_reply_working() {
+    scenario(|| async {
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let (http, _requests, discord) = fake_discord_http().await;
+        let (_dir, server) = server_with_http(harness, http).await;
+        std::fs::write(
+            server.state_dir().join("config.toml"),
+            "[[channels]]\nid = \"42\"\nrequire_mention = false\n[delivery]\nevidence_markers_enabled = false\n",
+        )
+        .unwrap();
+        assert!(
+            crate::config::reload_config(server.state_dir())
+                .await
+                .1
+                .is_none()
+        );
+        let (_release, spin) = looping();
+        let tools = plugin_tools("stuck", LoopingTool(spin), Duration::from_millis(500)).await;
+        let server = server.with_module_tools(tools).unwrap();
+        let mut input = String::new();
+        for (id, name, arguments) in [
+            (1, "stuck", json!({})),
+            (2, "reply", json!({"channel_id": "42", "content": "hello"})),
+        ] {
+            let mut call = request(name, arguments);
+            call["id"] = json!(id);
+            input.push_str(&format!("{call}\n"));
+        }
+        let (_events, receiver) = mpsc::channel(1);
+
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_with_input(
+                Arc::new(server),
+                receiver,
+                CancellationToken::new(),
+                StdioExitPolicy::ShutdownProcess,
+                input.as_bytes(),
+            ),
+        )
+        .await
+        .expect("the stuck call does not hold the loop");
+        assert_eq!(end, StdioEnd::ClientClosed);
+
+        let mut lines = BufReader::new(reader).lines();
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            responses.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        let message = responses[0]["error"]["message"].as_str().unwrap();
+        assert!(message.contains("outcome unknown"), "{message}");
+        assert_eq!(
+            result_value(&responses[1])["message_ids"],
+            json!(["9001"]),
+            "{}",
+            responses[1]
+        );
+        discord.abort();
+    });
+}
+
+#[tokio::test]
+async fn a_panic_in_a_plugin_tool_returns_an_error_and_its_thread_serves_the_next_call() {
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let tools = plugin_tools("crashing", PanickingTool, Duration::from_secs(5)).await;
+    let server = server.with_module_tools(tools).unwrap();
+    let failed = handle_request(&server, request("crashing", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(failed["error"]["code"], json!(-32000));
+    let message = failed["error"]["message"].as_str().unwrap();
+    assert!(message.contains("internal panic"), "{message}");
+    assert!(!message.contains("tool panic sentinel"), "{message}");
+    let served = handle_request(&server, request("crashing", json!({"absent": "no"})))
+        .await
+        .unwrap();
+    assert_eq!(result_value(&served), json!({"absent": "no"}));
+}
+
+/// Answers after a delay, as a tool waiting on a slow or silent service does.
+struct SlowTool(Duration);
+impl McpTool for SlowTool {
+    fn call<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.0).await;
+            Ok(json!({"slept": true}))
+        })
+    }
+}
+
+/// Runs `slow` then `extension` through the stdio loop and returns how it ended
+/// and what it wrote. Stdin closes unless `stop_after` says to stop instead.
+async fn stop_during_a_call(
+    delay: Duration,
+    stop_after: Option<Duration>,
+) -> (StdioEnd, Vec<Value>) {
+    stop_with_waiting(delay, stop_after, &[2]).await
+}
+
+/// A server with a `slow` tool and a quick one called `extension`.
+async fn slow_server(
+    delay: Duration,
+    writer: tokio::io::DuplexStream,
+) -> (tempfile::TempDir, DioneServer) {
+    let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+    let (dir, server) = server(harness).await;
+    let slow = RegisteredTool::new(
+        ToolDefinition::new(
+            const { ToolName::fixed("slow") },
+            "Test tool",
+            json!({"type":"object"}),
+        ),
+        Arc::new(SlowTool(delay)),
+    );
+    let server = server
+        .with_module_tools(vec![fake("extension", false), slow])
+        .unwrap();
+    (dir, server)
+}
+
+/// A client that has sent `slow` and an `extension` request for each id in
+/// `waiting`, and the stdin they arrive on.
+async fn client_with_waiting(
+    waiting: &[u64],
+) -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+    let (mut client, stdin) = tokio::io::duplex(64 * 1024);
+    let behind = waiting.iter().map(|id| (*id, "extension"));
+    for (id, name) in std::iter::once((1, "slow")).chain(behind) {
+        let mut call = request(name, json!({"message": "next"}));
+        call["id"] = json!(id);
+        client
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    (client, stdin)
+}
+
+/// [`stop_during_a_call`] with an `extension` request for each id in `waiting`
+/// behind the slow one.
+async fn stop_with_waiting(
+    delay: Duration,
+    stop_after: Option<Duration>,
+    waiting: &[u64],
+) -> (StdioEnd, Vec<Value>) {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let (_dir, server) = slow_server(delay, writer).await;
+    let (client, stdin) = client_with_waiting(waiting).await;
+    let cancel = CancellationToken::new();
+    let client = match stop_after {
+        Some(after) => {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                cancel.cancel();
+            });
+            Some(client)
+        }
+        None => {
+            drop(client);
+            None
+        }
+    };
+    let (_events, receiver) = mpsc::channel(1);
+    let end = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            cancel,
+            StdioExitPolicy::ShutdownProcess,
+            BufReader::new(stdin),
+        ),
+    )
+    .await
+    .expect("a hung call must not keep the loop running");
+    drop(client);
+
+    let mut lines = BufReader::new(reader).lines();
+    let mut responses = Vec::new();
+    // A task left running may still hold the output, so don't wait for its end.
+    while let Ok(line) = tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await {
+        let Some(line) = line.unwrap() else { break };
+        responses.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    (end, responses)
+}
+
+#[test_case::test_case(None, StdioEnd::ClientClosed; "client closes stdin")]
+#[test_case::test_case(Some(Duration::from_secs(1)), StdioEnd::Stopped; "told to stop")]
+#[tokio::test(start_paused = true)]
+async fn a_hung_call_is_cut_off_with_an_unknown_outcome(
+    stop_after: Option<Duration>,
+    expected: StdioEnd,
+) {
+    let (end, responses) = stop_during_a_call(Duration::from_secs(3600), stop_after).await;
+    assert_eq!(end, expected);
+    assert_eq!(responses.len(), 2, "{responses:?}");
+    assert_eq!(responses[0]["id"], json!(1));
+    let message = responses[0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("unknown"), "{message}");
+    assert_eq!(responses[1]["id"], json!(2));
+    let message = responses[1]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("not run"), "{message}");
+}
+
+/// A call that finishes soon never has a request refused behind it, however
+/// many are waiting.
+#[tokio::test(start_paused = true)]
+async fn a_burst_past_the_read_ahead_limit_is_all_served_in_order() {
+    let extra: Vec<u64> = (2..102).collect();
+    let (end, responses) = stop_with_waiting(Duration::from_secs(1), None, &extra).await;
+    assert_eq!(end, StdioEnd::ClientClosed);
+    let ids: Vec<u64> = responses
+        .iter()
+        .map(|response| response["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, (1..102).collect::<Vec<_>>());
+    assert!(responses.iter().all(|response| response["error"].is_null()));
+}
+
+/// The loop holds 64 lines behind a call. One fewer, exactly that many and one
+/// more must all see the end of stdin and answer every request once.
+#[test_case::test_case(63, 0; "below the read ahead limit")]
+#[test_case::test_case(64, 0; "at the limit")]
+#[test_case::test_case(65, 1; "past the limit")]
+#[tokio::test(start_paused = true)]
+async fn a_hung_call_with_a_full_read_ahead_still_sees_stdin_close(waiting: u64, busy: usize) {
+    let extra: Vec<u64> = (2..2 + waiting).collect();
+    let (end, responses) = stop_with_waiting(Duration::from_secs(3600), None, &extra).await;
+    assert_eq!(end, StdioEnd::ClientClosed);
+    let message = |response: &Value| response["error"]["message"].as_str().unwrap().to_owned();
+    let mut ids: Vec<u64> = responses
+        .iter()
+        .map(|response| response["id"].as_u64().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..2 + waiting).collect::<Vec<_>>());
+    let refused = responses
+        .iter()
+        .filter(|response| message(response).contains("too many requests"))
+        .count();
+    assert_eq!(refused, busy, "{responses:?}");
+    let cut_off = responses
+        .iter()
+        .find(|response| response["id"] == json!(1))
+        .unwrap();
+    assert!(message(cut_off).contains("unknown"), "{cut_off}");
+}
+
+/// The refusal of the 65th waiting request finds the output broken. Stdin stays
+/// open and the call never returns, so nothing else ends the loop.
+#[tokio::test(start_paused = true)]
+async fn an_output_that_breaks_during_a_hung_call_stops_the_process() {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    drop(reader);
+    let (_dir, server) = slow_server(Duration::from_secs(3600), writer).await;
+    let waiting: Vec<u64> = (2..67).collect();
+    let (client, stdin) = client_with_waiting(&waiting).await;
+    let (_events, receiver) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    let end = tokio::time::timeout(
+        // 5 seconds until the refusal, 5 more for the call, and some room.
+        Duration::from_secs(15),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            cancel.clone(),
+            StdioExitPolicy::ShutdownProcess,
+            BufReader::new(stdin),
+        ),
+    )
+    .await
+    .expect("a broken output must end a hung call");
+    assert_eq!(end, StdioEnd::Stopped);
+    assert!(cancel.is_cancelled());
+    drop(client);
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_that_finish_in_time_are_answered_after_stdin_closes() {
+    let (end, responses) = stop_during_a_call(Duration::from_secs(1), None).await;
+    assert_eq!(end, StdioEnd::ClientClosed);
+    let ids: Vec<&Value> = responses.iter().map(|response| &response["id"]).collect();
+    assert_eq!(ids, [&json!(1), &json!(2)]);
+    assert!(responses.iter().all(|response| response["error"].is_null()));
 }

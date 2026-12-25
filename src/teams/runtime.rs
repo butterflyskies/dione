@@ -578,6 +578,7 @@ mod tests {
     fn capture_rejection(headers: &HeaderMap, error: ProbeError) -> String {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let writer = CapturedLog(Arc::clone(&bytes));
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
@@ -735,6 +736,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let writer = CapturedLog(bytes.clone());
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)

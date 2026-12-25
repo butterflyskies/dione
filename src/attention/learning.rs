@@ -2493,6 +2493,69 @@ mod tests {
     }
 
     #[test]
+    fn losing_a_holdout_source_to_revalidation_removes_its_evaluation_sample() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_path(&directory);
+        let mut store = AttentionStore::open_with_limits(path.clone(), limits()).unwrap();
+        populate(&mut store);
+        store
+            .open_evaluation(
+                &"recipient".into(),
+                EvaluationPlan {
+                    id: "heldout".into(),
+                    record_ids: vec![RecordId::new("r5").unwrap(), RecordId::new("r6").unwrap()],
+                    fixed_baseline: FixedThresholdPolicy {
+                        wanted: 0.5,
+                        prompt: 0.5,
+                        participation: 1.0,
+                        change: 1.0,
+                    },
+                    limits: permissive_limits(),
+                    opened_at_ms: 600,
+                },
+            )
+            .unwrap();
+        let samples = serde_json::to_value(&store.state.evaluation_samples).unwrap();
+        assert!(samples["heldout"].is_object());
+        let holdout = store.record(&RecordId::new("r5").unwrap()).unwrap();
+        let lost = holdout.sources[0].clone();
+
+        store
+            .revalidate(ValidationFact {
+                source: lost,
+                status: ValidationStatus::Invalid,
+                checked_at_ms: 700,
+            })
+            .unwrap();
+
+        assert!(store.state.evaluation_samples.is_empty());
+        store.update_limits(limits()).unwrap();
+        drop(store);
+
+        // An older build kept the sample in the file.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["evaluation_samples"] = samples;
+        let mut unmarked = value.clone();
+        unmarked["opened_evaluations"]["heldout"]["invalidated_source"] = false.into();
+        std::fs::write(&path, serde_json::to_vec(&unmarked).unwrap()).unwrap();
+        assert!(matches!(
+            AttentionStore::open_with_limits(path.clone(), limits()),
+            Err(StoreError::Invalid("retained review provenance is invalid"))
+        ));
+
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let reopened = AttentionStore::open_with_limits(path, limits()).unwrap();
+        assert!(reopened.state.evaluation_samples.is_empty());
+        assert!(
+            reopened
+                .opened_evaluation(&"heldout".into())
+                .unwrap()
+                .invalidated_source
+        );
+    }
+
+    #[test]
     fn invalidated_active_artifact_can_only_roll_back_to_compatible_unaffected_policy() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = AttentionStore::open_with_limits(store_path(&directory), limits()).unwrap();

@@ -362,6 +362,34 @@ async fn multi_chunk_sends_every_chunk_in_order() {
     assert_eq!(bodies, vec!["one\n", "two"]);
 }
 
+/// #1132: the same text goes out in one part, where the marker is in the middle,
+/// and is refused before any POST when a split leaves the marker at an end.
+#[cfg(feature = "oneshot-test-seam")]
+#[tokio::test]
+async fn a_split_that_leaves_a_marker_at_an_end_posts_nothing() {
+    for (limit, dry_run, posts) in [(2000, false, 1), (24, false, 0), (24, true, 0)] {
+        let (proxy, requests, server) = mock_discord(BOT_ID, &[200]).await;
+        let mut req = request("one [\u{1F50D}=v3:claim:DA]\n\ntwo");
+        req.allow_multi_chunk = true;
+        req.dry_run = dry_run;
+        let cfg = config(|raw| raw.delivery.text_chunk_limit = limit);
+        let outcome = run(&cfg, &req, &proxy).await;
+        server.abort();
+
+        let json = outcome.to_json();
+        assert_eq!(json["ok"], json!(posts == 1), "{json}");
+        if posts == 0 {
+            assert_eq!(json["reason"], json!("contradictionary_bounce"), "{json}");
+            assert_eq!(json["retryable"], json!(false));
+            assert_eq!(json["delivery_ambiguous"], json!(false));
+            assert_eq!(outcome.exit_code(), 2);
+        }
+        let requests = requests.lock().await.clone();
+        let posted = requests.iter().filter(|r| r.method == "POST").count();
+        assert_eq!(posted, posts, "{requests:#?}");
+    }
+}
+
 /// Sends "one\n\ntwo" as two chunks against a mock that answers the
 /// POSTs with `post_statuses`, and returns the outcome and the requests.
 #[cfg(feature = "oneshot-test-seam")]

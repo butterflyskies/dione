@@ -258,14 +258,17 @@ fn golden_message(channel: u64, id: u64, content: &str) -> NotificationEvent {
         targeting: crate::discord::events::MessageTargeting::Ambient,
         timestamp: crate::timestamp::Timestamp::parse("2026-01-01T12:00:00Z").unwrap(),
         attachments: vec![],
+        embeds: Default::default(),
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -296,6 +299,7 @@ fn golden_edit(channel: u64, id: u64, content: &str) -> NotificationEvent {
         message_id: MessageId::new(id),
         user: format!("user-{id}"),
         user_id: serenity::model::id::UserId::new(300 + id),
+        sender_verified: true,
         new_content: content.to_owned(),
         timestamp: crate::timestamp::Timestamp::parse("2026-01-01T12:00:05Z").unwrap(),
         thread_parent_id: None,
@@ -533,14 +537,17 @@ mod buffer {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         })
     }
 
@@ -833,6 +840,7 @@ mod buffer {
             message_id: MessageId::new(1),
             user: "alice".to_string(),
             user_id: UserId::new(100),
+            sender_verified: true,
             new_content: "edited".to_string(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -873,6 +881,7 @@ mod buffer {
             message_id: MessageId::new(1),
             user: "alice".to_string(),
             user_id: UserId::new(100),
+            sender_verified: true,
             new_content: new_content.to_string(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -906,6 +915,7 @@ mod buffer {
             message_id: MessageId::new(1),
             user: "alice".to_string(),
             user_id: UserId::new(100),
+            sender_verified: true,
             new_content: "edited [🔍=v1:AAAAAAAAAAw]".to_string(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -1063,14 +1073,17 @@ mod buffer {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         assert!(matches!(
             offer(&mut buf, ch2_event, Duration::from_millis(500)),
@@ -1186,8 +1199,10 @@ mod buffer_proptests {
                     targeting: crate::discord::events::MessageTargeting::Ambient,
                     timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
                     attachments: vec![],
+                    embeds: Default::default(),
                     is_voice_message: false,
                     thread_parent_id: None,
+                    thread_starter_message_id: None,
                     reply_to_message_id: if i % 2 == 0 {
                         None
                     } else {
@@ -1198,6 +1213,7 @@ mod buffer_proptests {
                     reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
                 }))
                 .collect();
 
@@ -1263,14 +1279,17 @@ mod buffer_proptests {
                     targeting: crate::discord::events::MessageTargeting::Ambient,
                     timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
                     attachments: vec![],
+                    embeds: Default::default(),
                     is_voice_message: false,
                     thread_parent_id: None,
+                    thread_starter_message_id: None,
                     reply_to_message_id: reply_to,
                     reply_to_user_id: None,
                     reply_to_user: None,
                     reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
                 });
                 let result = offer(&mut buf, event, delay);
                 prop_assert!(matches!(result, BufferResult::Buffered));
@@ -1308,8 +1327,10 @@ mod buffer_proptests {
                     targeting: crate::discord::events::MessageTargeting::Ambient,
                     timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
                     attachments: vec![],
+                    embeds: Default::default(),
                     is_voice_message: false,
                     thread_parent_id: None,
+                    thread_starter_message_id: None,
                     reply_to_message_id: if i % 2 == 0 {
                         None
                     } else {
@@ -1320,6 +1341,7 @@ mod buffer_proptests {
                     reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
                 }))
                 .collect();
 
@@ -1398,14 +1420,17 @@ mod pipeline {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         })
     }
 
@@ -1448,6 +1473,7 @@ mod pipeline {
             message_id: MessageId::new(1),
             user: format!("user-{user_id}"),
             user_id,
+            sender_verified: true,
             new_content: "edited content".to_string(),
             timestamp: Timestamp::parse("2026-01-01T00:00:01Z").unwrap(),
             thread_parent_id: None,
@@ -2144,14 +2170,17 @@ mod pipeline {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-06-08T12:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(9001)),
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(777)),
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
 
         let result = pipeline_step(

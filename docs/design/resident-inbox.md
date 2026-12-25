@@ -406,8 +406,10 @@ activity.
   it. `docs/slack.md` says so.
 - **Dedupe.** The durable queue checks `ProviderEventKey` before it inserts
   (`src/durable/queue.rs:254-277`). It keeps acknowledged keys for the
-  retention window (`engine.rs:201-204`). A Slack redelivery after a Dione
-  restart returns `Duplicate`, and Slack acknowledges it.
+  retention window at most (`retained` in `src/durable/engine.rs`); when the
+  limit is reached, the oldest go earlier. A Slack redelivery after a Dione
+  restart returns `Duplicate` as long as its key is still kept, and Slack
+  acknowledges it; otherwise the session sees it again.
 - **Second process.** The lifetime store lock makes a second Dione on the same
   state directory fail at prepare time with `Locked`. Surface that failure as a
   startup error. Two Socket Mode connections would split Slack's events between
@@ -585,10 +587,13 @@ them.
 
 ## What #797 built differently
 
-- **Every pump storage failure is fatal.** The plan names a failed
-  acknowledgement. The pump also stops the process when renewing the
-  resident or taking a lease fails. One rule keeps the order guarantee
-  simple, and the next process replays whatever is left.
+- **A pump storage failure is retried in place (#657).** The plan stopped the
+  process on a failed acknowledgement. The pump now treats a failed renewal,
+  lease or acknowledgement alike: it reports live delivery as down, waits 1 to
+  30 seconds, and calls `rebind_resident` before the next lease. That clears
+  its leases, so the same event comes first again, as it would in a new
+  process. An event whose acknowledgement failed isn't written again by the same
+  process, only settled. Only a dead MCP output still stops the process.
 - **Admission does not renew the resident.** `rebind_resident` at open
   registers it for 24 hours, and the pump renews it before each lease.
   Events that arrive before `notifications/initialized` wait in the store.

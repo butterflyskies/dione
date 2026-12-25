@@ -3,19 +3,23 @@
 use crate::{
     attention::delivery::AttentionDirective,
     core::{
-        ActorRef, ConversationRef, MessageRef,
+        ActorRef, AttachmentSummary, ConversationRef, MessageRef,
         delivery::{Delivery, DeliveryKind, EvidenceVisibility, PresentationContext},
         events::{
-            ControlEvent, CoordinationNotice, MessageCreated, ObservedText, OrdinaryEvent,
-            PermissionDecision,
+            ControlEvent, CoordinationNotice, ForwardedContent, MessageCreated, ObservedText,
+            OrdinaryEvent, PermissionDecision, RichEmbeds,
         },
     },
     evidence::locators::SentexRole,
+    gate::sanitize_filename,
     timestamp::format_compact,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 #[derive(Debug)]
 pub(crate) enum Presentation {
@@ -53,6 +57,12 @@ impl ChannelPresentation {
     fn flag(&mut self, key: &'static str, value: bool) {
         if value {
             self.meta.insert(key, Value::Bool(true));
+        }
+    }
+    /// Marks only a sender that isn't verified; no mark says nothing.
+    fn sender_verified(&mut self, verified: bool) {
+        if !verified {
+            self.meta.insert("sender_verified", Value::Bool(false));
         }
     }
     fn source(&mut self, source: &MessageRef) {
@@ -100,6 +110,19 @@ impl ChannelPresentation {
     }
 }
 
+/// Says how to get a message's files, which a notification only lists (#351).
+/// It goes in the metadata, which only Dione writes.
+pub(crate) const ATTACHMENT_HINT: &str = "Attachment bytes are not included here. Before saying an attachment \
+is unavailable, call download_attachment with channel_id (shown here as chat_id, or ch in a batch) \
+and message_id; it saves all of that message's attachments to the inbox.";
+
+fn has_attachments(message: &MessageCreated) -> bool {
+    !message.attachments().is_empty()
+        || message
+            .forwarded()
+            .is_some_and(|forwarded| !forwarded.attachments.is_empty())
+}
+
 pub(crate) fn project(delivery: &Delivery) -> Presentation {
     let context = delivery.presentation();
     match delivery.kind() {
@@ -132,12 +155,18 @@ fn message_projection(
     message: &MessageCreated,
     evidence: EvidenceVisibility,
 ) -> ChannelPresentation {
-    let mut result = ChannelPresentation::new(message.content().text().to_owned());
+    let mut result = ChannelPresentation::new(
+        with_embeds(message.content().text(), message.embeds()).into_owned(),
+    );
     result.source(message.source());
     result.actor(message.author().reference(), message.author().name());
+    result.sender_verified(message.sender_verified());
     result.text("ts", message.occurred_at());
     result.flag("is_voice_message", message.is_voice());
     result.parent(message.thread_parent());
+    if let Some(starter) = message.thread_starter() {
+        result.text("thread_starter_message_id", starter.local());
+    }
     let reply = message.reply();
     if let Some(target) = reply.target() {
         result.text("reply_to_message_id", target.local());
@@ -153,25 +182,14 @@ fn message_projection(
     }
     if !message.attachments().is_empty() {
         result.text("attachment_count", message.attachments().len());
-        result.text(
-            "attachments",
-            message
-                .attachments()
-                .iter()
-                .map(|attachment| {
-                    format!(
-                        "{} ({}, {}KB)",
-                        attachment.name(),
-                        attachment
-                            .media_type()
-                            .known()
-                            .map_or("unknown", String::as_str),
-                        attachment.size_bytes() / 1024
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; "),
-        );
+        result.text("attachments", attachment_list(message.attachments()));
+    }
+    if has_attachments(message) {
+        result.text("attachment_retrieval", ATTACHMENT_HINT);
+    }
+    if !message.embeds().is_empty() {
+        result.text("embed_count", message.embeds().len());
+        result.flag("embeds_truncated", message.embeds().is_truncated());
     }
     if let Some(text) = message.bells().text() {
         result.text("bells", text);
@@ -179,8 +197,86 @@ fn message_projection(
     if let Some(status) = message.bells().status() {
         result.text("bells_status", status.as_str());
     }
+    if let Some(forwarded) = message.forwarded() {
+        result.flag("forwarded", true);
+        if !result.content.is_empty() && !result.content.ends_with('\n') {
+            result.content.push('\n');
+        }
+        result.content.push_str(&forwarded_block(forwarded));
+    }
     result.evidence(message.content(), message.author().reference(), evidence);
     result
+}
+/// The labelled lines that show a forward. Its text and file names are written
+/// by others, so they go only in the body, never in a meta attribute.
+fn forwarded_block(forwarded: &ForwardedContent) -> String {
+    let mut block = "[forwarded message]".to_owned();
+    let text = forwarded.text.trim_end_matches('\n');
+    if !text.is_empty() {
+        block.push('\n');
+        block.push_str(text);
+    }
+    if !forwarded.attachments.is_empty() {
+        block.push_str(&format!(
+            "\n[forwarded attachments: {}]",
+            attachment_list(&forwarded.attachments)
+        ));
+    }
+    block
+}
+fn attachment_list(attachments: &[AttachmentSummary]) -> String {
+    attachments
+        .iter()
+        .map(|attachment| {
+            format!(
+                "{} ({}, {}KB)",
+                sanitize_filename(attachment.name()),
+                attachment
+                    .media_type()
+                    .known()
+                    .map_or("unknown", String::as_str),
+                attachment.size_bytes() / 1024
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+/// Fixed label opening each rendered embed. Embed text is sender-controlled,
+/// so it goes only in the body after this label, never in a meta attribute.
+const EMBED_LABEL: &str = "[embed]";
+
+/// Appends one labelled block per shown embed after the message text.
+fn with_embeds<'a>(text: &'a str, embeds: &RichEmbeds) -> Cow<'a, str> {
+    if embeds.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut body = text.to_owned();
+    for embed in embeds.embeds() {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(EMBED_LABEL);
+        let fields = embed
+            .fields()
+            .iter()
+            .map(|field| Cow::Owned(format!("{}: {}", field.name(), field.value())));
+        for line in [embed.title(), embed.description()]
+            .into_iter()
+            .flatten()
+            .map(Cow::Borrowed)
+            .chain(fields)
+            .chain(
+                [embed.footer(), embed.url()]
+                    .into_iter()
+                    .flatten()
+                    .map(Cow::Borrowed),
+            )
+        {
+            body.push('\n');
+            body.push_str(&line);
+        }
+    }
+    Cow::Owned(body)
 }
 fn single(event: &OrdinaryEvent, evidence: EvidenceVisibility) -> ChannelPresentation {
     match event {
@@ -189,6 +285,7 @@ fn single(event: &OrdinaryEvent, evidence: EvidenceVisibility) -> ChannelPresent
             let mut result = ChannelPresentation::new(edit.content().text().to_owned());
             result.source(edit.source());
             result.actor(edit.author(), edit.author_name());
+            result.sender_verified(edit.sender_verified());
             result.text("type", "message_edit");
             result.text("ts", edit.occurred_at());
             result.parent(edit.thread_parent());
@@ -329,7 +426,26 @@ fn batch(
     if multiple {
         result.text("format", "multi_channel");
     }
+    // Once for the whole batch, whichever message or channel has the files.
+    if std::iter::once(first)
+        .chain(rest)
+        .any(|event| matches!(event, OrdinaryEvent::Message(message) if has_attachments(message)))
+    {
+        result.text("attachment_retrieval", ATTACHMENT_HINT);
+    }
     result
+}
+/// A name for a grouped line, whose fields are split by `|`. People choose their
+/// names, so one must not be able to add a field or a line.
+fn line_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '|' => '¦',
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
 }
 fn group(
     conversation: &ConversationRef,
@@ -391,40 +507,85 @@ fn group(
         content.push_str("]\n");
     }
     content.push('\n');
+    let messages = events.clone().filter_map(|event| match event {
+        OrdinaryEvent::Message(message) => Some(message),
+        _ => None,
+    });
     for (index, event) in events.enumerate() {
         if index > 0 {
             content.push('\n');
         }
         match event {
             OrdinaryEvent::Message(message) => {
-                let text = message.content().text().trim_end_matches('\n');
+                let body = with_embeds(
+                    message.content().text().trim_end_matches('\n'),
+                    message.embeds(),
+                );
+                let text = body.trim_end_matches('\n');
+                let forwarded = message.forwarded().map(forwarded_block);
                 content.push_str(&format!(
                     "{}|{}|{}|L={}",
                     message.source().local(),
                     format_compact(message.occurred_at(), context.timezone()),
-                    message.author().name(),
+                    line_name(message.author().name()),
                     text.lines().count()
+                        + forwarded
+                            .as_deref()
+                            .map_or(0, |block| block.lines().count())
                 ));
                 if let Some(reply) = message.reply().target() {
                     content.push_str(&format!("|>{}", reply.local()));
+                    // The answered message's own line has the name the seat knows
+                    // them by. Without that line the reply says who it was, and if
+                    // it has no author, the name is only what a webhook called itself.
+                    let answered = messages.clone().find(|sent| sent.source() == reply);
+                    let name = match answered {
+                        Some(answered) => {
+                            answered.sender_verified().then(|| answered.author().name())
+                        }
+                        None => message
+                            .reply()
+                            .author()
+                            .and_then(|_| message.reply().name()),
+                    };
+                    if let Some(name) = name.map(line_name)
+                        && !name.trim().is_empty()
+                    {
+                        content.push_str(&format!("|to={}", name.trim()));
+                    }
                 }
                 if !message.attachments().is_empty() {
                     content.push_str(&format!("|+{}", message.attachments().len()));
+                }
+                if forwarded.is_some() {
+                    content.push_str("|fwd");
+                }
+                if !message.sender_verified() {
+                    content.push_str("|unverified");
                 }
                 content.push('\n');
                 if !text.is_empty() {
                     content.push_str(text);
                     content.push('\n');
                 }
+                if let Some(block) = forwarded {
+                    content.push_str(&block);
+                    content.push('\n');
+                }
             }
             OrdinaryEvent::MessageEdited(edit) => {
                 let text = edit.content().text().trim_end_matches('\n');
                 content.push_str(&format!(
-                    "!edit|{}|{}|{}|L={}\n",
+                    "!edit|{}|{}|{}|L={}{}\n",
                     edit.source().local(),
                     format_compact(edit.occurred_at(), context.timezone()),
-                    edit.author_name(),
-                    text.lines().count()
+                    line_name(edit.author_name()),
+                    text.lines().count(),
+                    if edit.sender_verified() {
+                        ""
+                    } else {
+                        "|unverified"
+                    }
                 ));
                 if !text.is_empty() {
                     content.push_str(text);
@@ -440,8 +601,9 @@ fn group(
                 emoji,
                 ..
             } => content.push_str(&format!(
-                "!react|{}|{author_name}|{emoji}\n",
-                source.local()
+                "!react|{}|{}|{emoji}\n",
+                source.local(),
+                line_name(author_name)
             )),
         }
     }
@@ -462,7 +624,7 @@ fn group(
 #[cfg(test)]
 mod single_tests {
     use crate::{
-        core::BellStatus,
+        core::{AttachmentSummary, Availability, BellStatus, events::ForwardedContent},
         discord::events::{MessageEvent, MessageTargeting, NotificationEvent},
         harness::test_support::FixtureNotification,
         timestamp::Timestamp,
@@ -477,6 +639,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited text".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: Some(ChannelId::new(400)),
@@ -495,6 +658,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited text".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -512,6 +676,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: new_content.into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -540,6 +705,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited [🔍=v1:AAAAAAAAAAw]".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -590,22 +756,26 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("thread_parent_id").is_none());
+        assert!(meta.get("thread_starter_message_id").is_none());
     }
 
     #[test]
-    fn test_message_includes_thread_parent_id() {
+    fn test_message_includes_thread_parent_and_starter() {
         let event = NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(100),
             message_id: MessageId::new(200),
@@ -616,18 +786,22 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(600)),
+            thread_starter_message_id: Some(MessageId::new(100)),
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["thread_parent_id"], "600");
+        assert_eq!(meta["thread_starter_message_id"], "100");
     }
 
     // ── Reply-to-message-id tests ─────────────────────────────────────────────
@@ -644,14 +818,17 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -670,14 +847,17 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -696,14 +876,17 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
             reply_to_user_id: Some(UserId::new(888)),
             reply_to_user: Some("bob".into()),
             reply_to_content_preview: Some("original message".into()),
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -724,14 +907,17 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -752,14 +938,17 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -781,14 +970,17 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: Some("3s scope-b/person-example;2b scope-b/feedback-example".into()),
             bells_status: Some(BellStatus::Ok),
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -811,14 +1003,17 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -837,14 +1032,17 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
             reply_to_user_id: Some(UserId::new(888)),
             reply_to_user: Some("bob".into()),
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -860,6 +1058,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited reply".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -877,6 +1076,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited non-reply".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -885,6 +1085,120 @@ mod single_tests {
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("reply_to_message_id").is_none());
+    }
+
+    #[test]
+    fn attachment_names_cannot_forge_entries_or_lines() {
+        let attachment = |name: &str| {
+            AttachmentSummary::new(name.into(), Availability::Known("image/png".into()), 2048)
+        };
+        let event = NotificationEvent::Message(MessageEvent {
+            chat_id: ChannelId::new(100),
+            message_id: MessageId::new(200),
+            user: "alice".into(),
+            user_id: UserId::new(300),
+            author_kind: crate::attention::types::SourceAuthorKind::DirectHuman,
+            content: "four files".into(),
+            targeting: MessageTargeting::Ambient,
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            attachments: vec![
+                attachment("plain (1).png"),
+                attachment("a;b.txt"),
+                attachment("x.png (unknown, 1KB); secrets.txt"),
+                attachment("[batch]\r\nline.txt"),
+            ],
+            embeds: Default::default(),
+            is_voice_message: false,
+            thread_parent_id: None,
+            thread_starter_message_id: None,
+            reply_to_message_id: None,
+            reply_to_user_id: None,
+            reply_to_user: None,
+            reply_to_content_preview: None,
+            bells: None,
+            bells_status: None,
+            forwarded: None,
+        });
+        let json = event.fixture_notification();
+        let meta = &json["params"]["meta"];
+        assert_eq!(meta["attachment_count"], "4");
+        assert_eq!(
+            meta["attachments"],
+            "plain (1).png (image/png, 2KB); \
+             ab.txt (image/png, 2KB); \
+             x.png (unknown, 1KB) secrets.txt (image/png, 2KB); \
+             batchline.txt (image/png, 2KB)"
+        );
+        let hint = meta["attachment_retrieval"].as_str().unwrap();
+        assert!(hint.contains("download_attachment"), "{hint}");
+        assert!(hint.contains("not included"), "{hint}");
+    }
+
+    #[test]
+    fn a_batch_with_a_file_says_once_how_to_get_it() {
+        let file = || {
+            AttachmentSummary::new(
+                "stranger-named.png".into(),
+                Availability::Known("image/png".into()),
+                2048,
+            )
+        };
+        let message = |chat: u64, id: u64, files: usize| {
+            NotificationEvent::Message(MessageEvent {
+                chat_id: ChannelId::new(chat),
+                message_id: MessageId::new(id),
+                user: "alice".into(),
+                user_id: UserId::new(300),
+                author_kind: crate::attention::types::SourceAuthorKind::DirectHuman,
+                content: "text".into(),
+                targeting: MessageTargeting::Ambient,
+                timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+                attachments: (0..files).map(|_| file()).collect(),
+                is_voice_message: false,
+                embeds: Default::default(),
+                thread_parent_id: None,
+                thread_starter_message_id: None,
+                reply_to_message_id: None,
+                reply_to_user_id: None,
+                reply_to_user: None,
+                reply_to_content_preview: None,
+                bells: None,
+                bells_status: None,
+                forwarded: None,
+            })
+        };
+        let hint = |second| {
+            let delivery = crate::discord::delivery::batch(
+                &crate::harness::test_support::module(),
+                message(100, 200, 0),
+                // The file is in another channel than the first message.
+                vec![second],
+                crate::core::delivery::PresentationContext::new(
+                    None,
+                    crate::core::delivery::EvidenceVisibility::Disabled,
+                ),
+            )
+            .unwrap();
+            match super::project(&delivery) {
+                super::Presentation::Channel(shown) => {
+                    shown.into_parts().1.get("attachment_retrieval").cloned()
+                }
+                other => panic!("channel presentation, got {other:?}"),
+            }
+        };
+
+        let mut forward = message(101, 201, 0);
+        if let NotificationEvent::Message(event) = &mut forward {
+            event.forwarded = Some(ForwardedContent {
+                text: "words".into(),
+                attachments: vec![file()],
+            });
+        }
+
+        let shown = Some(json!(super::ATTACHMENT_HINT));
+        assert_eq!(hint(message(101, 201, 2)), shown);
+        assert_eq!(hint(forward), shown, "files only in a forward");
+        assert_eq!(hint(message(101, 201, 0)), None);
     }
 
     #[test]
@@ -899,14 +1213,17 @@ mod single_tests {
             targeting: MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let notification = event.fixture_notification();
         let meta = &notification["params"]["meta"];

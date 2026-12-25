@@ -6,7 +6,10 @@ use super::{
 };
 use crate::{
     config::{LoadedConfig, load_config},
-    discord::{events::MessageTargeting, verified_action::EventContext},
+    discord::{
+        events::{MessageTargeting, RichEmbeds},
+        verified_action::EventContext,
+    },
     gate::{GateDecision, InboundGate, OutboundGate},
     ingress_ledger::IngressLedger,
     state::State,
@@ -33,19 +36,17 @@ struct ResolvedSource {
     source: SourceVersion,
     message: serenity::model::channel::Message,
     thread_parent: Option<serenity::model::id::ChannelId>,
+    context: EventContext,
 }
 
 impl ResolvedSource {
+    /// The message this one replies to. A forward has none.
     fn reply(&self) -> Option<SourceKey> {
-        self.message
-            .message_reference
-            .as_ref()
-            .and_then(|reference| {
-                reference.message_id.map(|message_id| SourceKey {
-                    channel_id: reference.channel_id,
-                    message_id,
-                })
-            })
+        let reference = self.message.message_reference.as_ref()?;
+        Some(SourceKey {
+            channel_id: reference.channel_id,
+            message_id: crate::discord::events::reply_to_id(reference)?,
+        })
     }
 
     fn into_excerpt(self) -> SourceExcerpt {
@@ -184,7 +185,15 @@ impl SourceResolver {
         if message.id != key.message_id || message.channel_id != key.channel_id {
             return Err(SourceFailure::Unknown);
         }
-        if for_provider && !message.attachments.is_empty() {
+        // Attachments and shown embeds are evidence the provider request cannot carry.
+        if for_provider
+            && (!message.attachments.is_empty()
+                || !RichEmbeds::from_discord(&message.embeds).is_empty())
+        {
+            return Err(SourceFailure::Unknown);
+        }
+        // Forwarded words belong to someone else, and the request can't say so.
+        if for_provider && crate::discord::events::forwarded_snapshot(&message).is_some() {
             return Err(SourceFailure::Unknown);
         }
         let hash = content_hash(&message.content);
@@ -317,6 +326,7 @@ impl SourceResolver {
             source,
             message,
             thread_parent: parent,
+            context,
         })
     }
 
@@ -349,6 +359,28 @@ impl SourceResolver {
         (excerpts, false)
     }
 
+    /// The author's nickname in the server, which a fetched message leaves out.
+    /// Without an answer the sender keeps their global name. A webhook has no
+    /// nickname: its own name is the one shown.
+    async fn nickname(&self, resolved: &ResolvedSource) -> Option<String> {
+        let EventContext::Guild(guild) = resolved.context else {
+            return None;
+        };
+        if resolved.message.webhook_id.is_some() {
+            return None;
+        }
+        // Short, because one recovery cycle shares its time among up to 64 messages.
+        let timeout = Duration::from_millis(
+            load_config(&self.state_dir)
+                .raw
+                .attention
+                .request_timeout_ms
+                .min(1_000),
+        );
+        let member = self.http.get_member(guild, resolved.message.author.id);
+        tokio::time::timeout(timeout, member).await.ok()?.ok()?.nick
+    }
+
     /// Reconstructs an ambient event after revalidating its exact source and current authority.
     pub async fn recover_event(
         &self,
@@ -358,9 +390,31 @@ impl SourceResolver {
             .resolve_with_parent(source.key, Some(source), false)
             .await?;
         let reply = resolved.reply();
+        let nick = self.nickname(&resolved).await;
+        let thread_starter_message_id = crate::discord::events::thread_starter(
+            &self.http,
+            &self.state,
+            source.key.channel_id,
+            resolved.thread_parent,
+        )
+        .await;
         let message = resolved.message;
         let is_voice_message = crate::discord::events::is_voice(&message);
-        let timestamp = load_config(&self.state_dir).localize_rfc3339(
+        let config = load_config(&self.state_dir);
+        let forwarded = crate::discord::events::forwarded_content(&message);
+        if forwarded.is_some()
+            && crate::discord::events::judge_forward(
+                &config,
+                &self.ledger,
+                &self.http,
+                message.message_reference.as_ref(),
+            )
+            .await
+            .drops()
+        {
+            return Err(SourceFailure::Access);
+        }
+        let timestamp = config.localize_rfc3339(
             &message
                 .timestamp
                 .to_rfc3339()
@@ -369,7 +423,7 @@ impl SourceResolver {
         Ok(crate::discord::events::MessageEvent {
             chat_id: source.key.channel_id,
             message_id: source.key.message_id,
-            user: format!("<@{}>", source.author_id),
+            user: crate::discord::events::fetched_sender_name(nick.as_deref(), &message.author),
             user_id: source.author_id,
             author_kind: source.author_kind,
             content: message.content,
@@ -380,8 +434,10 @@ impl SourceResolver {
                 .iter()
                 .map(crate::discord::events::attachment_summary)
                 .collect(),
+            embeds: RichEmbeds::from_discord(&message.embeds),
             is_voice_message,
             thread_parent_id: resolved.thread_parent,
+            thread_starter_message_id,
             reply_to_message_id: reply
                 .filter(|key| key.channel_id == source.key.channel_id)
                 .map(|key| key.message_id),
@@ -390,6 +446,7 @@ impl SourceResolver {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded,
         })
     }
 }

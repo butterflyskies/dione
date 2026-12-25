@@ -1,0 +1,18 @@
+{
+  "about": "A turn is answered, and the reply is spoken once.",
+  "spoken": [
+    "Hello."
+  ],
+  "steps": [
+    {"by": "link", "does": "opens"},
+    {"by": "person", "says": "hi"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 1, "text": "hi", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c1", "turn": 1}},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 1}, "text": "Hello.", "result": "accepted"},
+    {"by": "endpoint", "sends": {"type": "say", "conversation": "c1", "turn": 1, "text": "Hello."}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 1}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c1", "turn": 1}},
+    {"by": "body", "plays": "Hello."},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c1", "turn": 1, "spoken": "Hello."}}
+  ]
+}

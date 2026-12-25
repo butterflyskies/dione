@@ -3,18 +3,19 @@
 //! Claude Code does not acknowledge `notifications/claude/channel`, so an
 //! event counts as delivered once its stdout write succeeds.
 use super::{
-    ProtocolOutput,
+    LiveDelivery, ProtocolOutput,
     inbox_codec::{InboxCodec, RESIDENT_LEASE, resident_options},
+    live_delivery::Retry,
     output::ProtocolOutputError,
-    supervise,
+    supervise_delivery,
 };
 use crate::{
     delivery::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
     durable::{
-        BindingController, DurableQueue, EndpointId, IdentityError, LeasedEvent, QueueError,
-        ResidentHandle,
+        BindingController, DurableQueue, EndpointId, EventId, IdentityError, QueueError,
+        QueueErrorKind, ResidentHandle,
     },
 };
 use camino::Utf8Path;
@@ -73,6 +74,7 @@ pub(crate) struct ClaudeInbox {
     resident: ResidentHandle<InboxEvent, ProviderEventKey>,
     endpoint: EndpointId,
     link: ClaudeLink,
+    live: LiveDelivery,
 }
 #[derive(Clone)]
 pub(crate) struct ClaudeAdmission {
@@ -80,6 +82,7 @@ pub(crate) struct ClaudeAdmission {
     stopped: CancellationToken,
 }
 pub(crate) struct RunningClaudeInbox {
+    queue: Queue,
     stopped: CancellationToken,
     pump: JoinHandle<Result<(), ClaudeInboxError>>,
 }
@@ -112,6 +115,7 @@ impl ClaudeInbox {
                 initialized: CancellationToken::new(),
                 stopped: CancellationToken::new(),
             },
+            live: LiveDelivery::default(),
         })
     }
     pub(crate) fn admission(&self) -> ClaudeAdmission {
@@ -123,39 +127,70 @@ impl ClaudeInbox {
     pub(crate) fn link(&self) -> ClaudeLink {
         self.link.clone()
     }
-    /// Spawns the pump. It waits for `notifications/initialized`, and a failure
-    /// stops the process so the next one can replay what is left.
+    pub(crate) fn live_delivery(&self) -> LiveDelivery {
+        self.live.clone()
+    }
+    /// Spawns the pump. It waits for `notifications/initialized`. A storage
+    /// failure is retried and Claude is told; only a dead output stops the process.
     pub(crate) fn start(
         self,
         output: ProtocolOutput,
         process_shutdown: CancellationToken,
     ) -> RunningClaudeInbox {
         let stopped = self.link.stopped.clone();
+        let queue = self.queue.clone();
         let pump = Pump {
             controller: self.queue.binding_controller(),
             resident: self.resident,
             endpoint: self.endpoint,
-            output,
+            output: output.clone(),
+            live: self.live.clone(),
+            failed: false,
+            written: None,
         };
+        let live = self.live;
         let initialized = self.link.initialized;
         let pump_stopped = stopped.clone();
         let pump_shutdown = process_shutdown.clone();
-        let pump = tokio::spawn(supervise(stopped.clone(), process_shutdown, async move {
-            tokio::select! {
-                biased;
-                _ = pump_stopped.cancelled() => Ok(()),
-                _ = pump_shutdown.cancelled() => Ok(()),
-                result = pump.run(&initialized) => result,
+        let supervised = supervise_delivery(
+            stopped.clone(),
+            process_shutdown,
+            live.clone(),
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = pump_stopped.cancelled() => Ok(()),
+                    _ = pump_shutdown.cancelled() => Ok(()),
+                    result = pump.run(&initialized) => result,
+                }
+            },
+        );
+        let pump = tokio::spawn(async move {
+            let result = supervised.await;
+            if live.has_crashed()
+                && let Some(notice) = live.notice()
+            {
+                let _ = output.write(&live_delivery_notice(&notice)).await;
             }
-        }));
-        RunningClaudeInbox { stopped, pump }
+            result
+        });
+        RunningClaudeInbox {
+            queue,
+            stopped,
+            pump,
+        }
     }
 }
 
 impl RunningClaudeInbox {
+    /// Stops the pump and drains accepted durable work, including on failure.
+    /// Ingress must finish first; the stopped token is not an atomic admission seal.
+    /// Canceling this future does not promise quiescence or release other queue owners.
     pub(crate) async fn shutdown(self) -> Result<(), ClaudeInboxError> {
         self.stopped.cancel();
-        self.pump.await.map_err(ClaudeInboxError::Worker)?
+        let result = self.pump.await.map_err(ClaudeInboxError::Worker);
+        self.queue.drain_owned().await;
+        result?
     }
 }
 
@@ -173,13 +208,27 @@ impl ResidentInbox for ClaudeAdmission {
                 ));
             }
             let key = event.key().clone();
-            self.queue
-                .enqueue_resident_with(Some(key), deliver_after, move || {
-                    Ok::<_, QueueError>((event, false))
-                })
-                .await
-                .map_err(|error| InboxError::new(InboxErrorKind::from(&error.kind), error))
+            admission(
+                self.queue
+                    .enqueue_resident_with(Some(key), deliver_after, move || {
+                        Ok::<_, QueueError>((event, false))
+                    })
+                    .await,
+            )
         })
+    }
+}
+
+fn admission(result: Result<Admission, QueueError>) -> Result<Admission, InboxError> {
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(error) if matches!(&error.kind, QueueErrorKind::DurabilityUncertain(_)) => {
+            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
+        }
+        Err(error) if matches!(&error.kind, QueueErrorKind::CompletionUnknown(_)) => {
+            Ok(Admission::CompletionUnknown(Box::new(error)))
+        }
+        Err(error) => Err(InboxError::new(InboxErrorKind::from(&error.kind), error)),
     }
 }
 
@@ -188,31 +237,86 @@ struct Pump {
     resident: ResidentHandle<InboxEvent, ProviderEventKey>,
     endpoint: EndpointId,
     output: ProtocolOutput,
+    live: LiveDelivery,
+    /// Whether the last attempt failed, and may have left a lease behind.
+    failed: bool,
+    /// The last event Claude got. If saving that failed, the event comes
+    /// again and must not be shown twice.
+    written: Option<EventId>,
 }
 impl Pump {
     /// Holds at most one lease and settles it before taking the next, so
     /// Claude Code sees events in admission order.
     async fn run(mut self, initialized: &CancellationToken) -> Result<(), ClaudeInboxError> {
         initialized.cancelled().await;
+        let mut retry = Retry::new(self.live.clone());
+        // The caller drops this future to stop the pump.
+        let never = CancellationToken::new();
         loop {
-            let Some(event) = self.next().await? else {
-                continue;
-            };
-            self.output
-                .write(&notification(&event.payload))
-                .await
-                .map_err(ClaudeInboxError::Output)?;
-            self.resident
-                .ack_checked(&self.endpoint, &event.delivery_token)
-                .await?;
+            match self.deliver_next().await {
+                Ok(()) => {
+                    self.failed = false;
+                    // Only a whole attempt counts, so Claude doesn't hear of a
+                    // recovery that fails again while saving.
+                    if self.live.running() {
+                        self.write(&live_delivery_notice("Dione's live delivery works again."))
+                            .await?;
+                    }
+                }
+                Err(error @ ClaudeInboxError::Output(_)) => return Err(error),
+                Err(error) => {
+                    if retry.failed(&error)
+                        && let Some(notice) = self.live.notice()
+                    {
+                        self.write(&live_delivery_notice(&notice)).await?;
+                    }
+                    self.failed = true;
+                    retry.wait(&never).await;
+                }
+            }
         }
     }
-    async fn next(&mut self) -> Result<Option<LeasedEvent<InboxEvent>>, QueueError> {
-        self.resident = self.controller.renew_resident().await?;
+    async fn deliver_next(&mut self) -> Result<(), ClaudeInboxError> {
+        // Rebinding hands back the event a failed attempt leased, so nothing
+        // later overtakes it. A new process does the same.
+        let wait = if self.failed {
+            self.resident = self
+                .controller
+                .rebind_resident(self.endpoint.clone())
+                .await?;
+            // An empty inbox shows the recovery at once.
+            Duration::ZERO
+        } else {
+            self.resident = self.controller.renew_resident().await?;
+            self.live.running();
+            LEASE_WAIT
+        };
+        let Some(event) = self
+            .resident
+            .next_event(&self.endpoint, wait, RESIDENT_LEASE)
+            .await?
+        else {
+            return Ok(());
+        };
+        if self.written != Some(event.event_id) {
+            self.write(&notification(&event.payload)).await?;
+            self.written = Some(event.event_id);
+        }
         self.resident
-            .next_event(&self.endpoint, LEASE_WAIT, RESIDENT_LEASE)
-            .await
+            .ack_checked(&self.endpoint, &event.delivery_token)
+            .await?;
+        Ok(())
     }
+    async fn write(&self, frame: &Value) -> Result<(), ClaudeInboxError> {
+        self.output
+            .write(frame)
+            .await
+            .map_err(ClaudeInboxError::Output)
+    }
+}
+
+fn live_delivery_notice(text: &str) -> Value {
+    super::frame::claude_channel(text, [("type", json!("live_delivery"))])
 }
 
 fn notification(event: &InboxEvent) -> Value {

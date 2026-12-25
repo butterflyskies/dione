@@ -82,6 +82,9 @@ cd dione
 cargo install --locked --path .
 ```
 
+To leave the [Periapsis voice](#periapsis-voice) plugin out of the binary, add
+`--no-default-features`.
+
 Build this checkout rather than relying on `cargo install dione`: the published
 crate can lag behind the interfaces described here. `--locked` uses the
 repository's reviewed dependency versions.
@@ -143,8 +146,37 @@ codex mcp add dione \
   -- dione --mode codex
 ```
 
-After MCP startup, read the session's `CODEX_THREAD_ID` and call
-`bind_codex_thread` with it. Repeat the binding for every new, resumed, forked
+Let Codex bind each session when it starts, with a hook in
+`$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "dione",
+            "tool": "bind_codex_session_start",
+            "input": { "session_id": "${session_id}" },
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Trust the hook once in `/hooks`. Codex fills in the session ID and calls Dione
+over the connection the session already has. The hook binds only when nothing
+is bound, and never replaces another session. The [operator
+reference](docs/reference.md#binding-a-codex-session) says when you still have
+to bind by hand.
+
+Without the hook, read the session's `CODEX_THREAD_ID` after MCP startup and
+call `bind_codex_thread` with it. Repeat the binding for every new, resumed, forked
 or switched conversation; Dione never guesses among loaded threads.
 `--codex-thread-id`, or an inherited `CODEX_THREAD_ID`, gives an initial
 binding for standalone deployments, but startup does not require one.
@@ -205,14 +237,54 @@ requires:
   `--mode oh-my-pi` for now: the extension cannot consume voice events yet.
 
 The listener binds `PERIAPSIS_LISTEN_ADDR`, default `127.0.0.1:3979`, and
-speaks plain WebSocket: put TLS in front of it. The bridge sends the token as
+speaks plain WebSocket, so Dione accepts only a loopback address. For a bridge
+on another machine, open an encrypted tunnel from that machine, for example
+`ssh -N -L 3979:127.0.0.1:3979 user@dione-host`, and point the bridge at
+`ws://127.0.0.1:3979` there. SSH checks the Dione machine's host key. A TLS
+proxy on the Dione machine also works, but only with a bridge built to open
+`wss://`. The bridge sends the token as
 `Authorization: Bearer`. Each `heard` reaches the seat with a single-use reply
 handle for `periapsis_say`, which expires after `turn_timeout_secs` (default
 60). At the deadline Dione speaks `timeout_notice`, if set, and ends the turn.
+If the inbox cannot take a `heard`, the body shows `away` and Dione closes the
+connection, so that the bridge reconnects and the person can try again. A
+`heard` the inbox already holds is refused as `busy`.
 Voice events are marked `private`, which is advisory: it asks the seat not
 to repost them, and Dione enforces nothing with it. What was heard and played
 is written to the resident inbox on disk and stays there until the seat
 acknowledges it. Dione can run Periapsis without a Discord token.
+
+To turn Periapsis off and keep its settings and token, add this to the config
+file and restart Dione:
+
+```toml
+[plugins]
+off = ["periapsis"]
+```
+
+Dione then opens no listener, offers no `periapsis_say` and does not check
+the settings in `[periapsis]`; the file must still be valid TOML. Unsetting
+`PERIAPSIS_BODY_TOKEN` also turns it off, but the section is still checked. A
+name in `off` that Dione doesn't know is logged and ignored.
+
+A Dione built with `--no-default-features` has no Periapsis code. It starts
+with an old `[periapsis]` section and inbox, and logs one warning if the token
+is still set. In both cases, a voice event still waiting in the inbox can no
+longer be answered. On Claude Code, if Periapsis was the only platform with a
+saved inbox (no Teams, Slack or CI), Dione leaves `claude-inbox.json` unopened and
+the event stays in it until such a platform is on.
+
+An older Dione ignores `[plugins]`. Before you go back to one, unset the token
+and check that `[periapsis]` is valid.
+
+### Selected-job CI waits
+
+An optional Forgejo adapter lets this Dione seat explicitly wait for one native
+CI job/task at a pinned PR head and base. Signed action hooks trigger current
+read-only observations and the existing durable resident inbox. Results mean
+**selected job finished**, never all-required-green or merge ready. It is disabled
+by default; an optional startup-only `[ci]` TOML table supplies its static settings,
+while credentials remain in the environment. See [scope, limits, and activation](docs/ci-selected-job-waits.md).
 
 ## Configuration
 
@@ -232,6 +304,8 @@ The main sections:
 | `[delivery]` | Reply chunking and threading, coalescing delay, event preamble |
 | `[access_requests]` | Expiry, queue size and notification cooldown for unknown senders |
 | `[teams]` | Teams conversation allowlist |
+| `[plugins]` | Plugins to turn off (changes need a restart) |
+| `[ci]` | Optional startup-only Forgejo source, repository and listener; credentials stay in environment |
 | `[periapsis]` | Voice body name, construct name, turn timeout and timeout notice |
 | `[attention]` | Optional ambient-message scoring; see the [attention guide](docs/attention.md) |
 
@@ -270,23 +344,23 @@ The tools Dione lists to the harness. Several descriptions mark a tool admin
 only, which asks the agent to run it only at an admin's request. When
 `access.admin_only_mutations = true`, Dione itself refuses attention changes
 and these tools: `add_allow_from`, `remove_allow_from`, `update_dm_policy`,
-`add_channel`, `update_channel`, `remove_channel`, `reload_config`,
-`approve_access`, `deny_access`, and the three server-mute tools, read-only
+`add_channel`, `update_channel`, `remove_channel`, `update_delivery`,
+`reload_config`, `approve_access`, `deny_access`, and the three server-mute tools, read-only
 `list_muted_servers` included (`src/mcp/dispatch.rs`).
 
 | Group | Tools |
 |-------|-------|
 | Messaging | `reply`, `react`, `edit_message`, `send_dm`, `send_file` |
-| History and search | `fetch_messages`, `fetch_new_since`, `fetch_pins`, `get_message`, `search_messages`, `download_attachment` |
+| History and search | `fetch_messages`, `fetch_new_since`, `fetch_pins`, `get_message`, `get_reactions`, `search_messages`, `download_attachment` |
 | Introspection | `list_guilds`, `list_channels`, `get_channel`, `can_view_channel`, `channel_effective_audience`, `get_user`, `get_member`, `list_roles`, `list_emojis` |
 | Management | `pin_message`, `unpin_message`, `create_thread`, `delete_message` |
-| Access and config | `list_access_requests`, `approve_access`, `deny_access`, `get_access_config`, `update_dm_policy`, `add_allow_from`, `remove_allow_from`, `list_config_channels`, `add_channel`, `update_channel`, `remove_channel`, `reload_config` |
+| Access and config | `list_access_requests`, `approve_access`, `deny_access`, `get_access_config`, `get_gate_policy`, `update_dm_policy`, `add_allow_from`, `remove_allow_from`, `list_config_channels`, `add_channel`, `update_channel`, `remove_channel`, `update_delivery`, `reload_config` |
 | Server mutes | `mute_server`, `unmute_server`, `list_muted_servers` |
 | Presence | `send_typing`, `set_presence`, `get_presence` |
 | Diagnostics | `get_version`, `set_trace_level`, `set_stderr_level` |
 | Held messages | `no_rly`, `rephrase`, `no_rly_stats`, `no_rly_condense`, `no_rly_vacuum` |
 | Attention | `attention` |
-| Codex mode only | `bind_codex_thread`, `register_event_consumer`, `handoff_event_consumer`, `claim_event_consumer`, `next_event`, `ack_event`, `event_queue_status` |
+| Codex mode only | `bind_codex_thread`, `bind_codex_session_start`, `register_event_consumer`, `handoff_event_consumer`, `claim_event_consumer`, `next_event`, `ack_event`, `event_queue_status` |
 | Teams enabled only | `teams_reply` |
 
 The [channel audience guide](docs/channel-audience.md) explains bounded member

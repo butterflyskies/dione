@@ -362,6 +362,81 @@ impl BlockScanner {
     }
 }
 
+/// Whether `content` has a literal backslash-n outside code, where Discord and
+/// Slack show it as two characters.
+///
+/// [`BlockScanner`] counts text after an unclosed backtick run as code, which
+/// is the safe side for its callers. Here a run opens code only if the same
+/// block also closes it: readers see a stray backtick as a backtick.
+pub(crate) fn has_literal_newline(content: &str) -> bool {
+    let mut scanner = BlockScanner::new();
+    let mut block = String::new();
+    let mut block_class = LineClass::Blank;
+    for line in content.split('\n') {
+        let class = scanner.push(line);
+        // Spans are found per block below, so none may hide the next block.
+        scanner.inline = None;
+        let heading = is_atx_heading(line.trim_start());
+        if heading || class != block_class {
+            if literal_newline_outside_spans(&block) {
+                return true;
+            }
+            block.clear();
+        }
+        // A heading is a block of its own.
+        block_class = if heading { LineClass::Blank } else { class };
+        if matches!(class, LineClass::Content | LineClass::Quote) {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    literal_newline_outside_spans(&block)
+}
+
+/// [`has_literal_newline`] for the lines of one block.
+fn literal_newline_outside_spans(block: &str) -> bool {
+    let bytes = block.as_bytes();
+    // Each backtick run: its start, its end, and whether a backslash escapes it.
+    let mut runs = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        while index < bytes.len() && bytes[index] == b'`' {
+            index += 1;
+        }
+        if index == start {
+            index += 1;
+            continue;
+        }
+        let backslashes = bytes[..start]
+            .iter()
+            .rev()
+            .take_while(|byte| **byte == b'\\')
+            .count();
+        runs.push((start, index, backslashes % 2 == 1));
+    }
+
+    let mut prose_start = 0;
+    let mut rest = runs.as_slice();
+    while let Some((&(start, end, escaped), after)) = rest.split_first() {
+        rest = after;
+        if escaped {
+            continue;
+        }
+        let closer = after
+            .iter()
+            .position(|(from, to, _)| to - from == end - start);
+        if let Some(closer) = closer {
+            if block[prose_start..start].contains(r"\n") {
+                return true;
+            }
+            prose_start = after[closer].1;
+            rest = &after[closer + 1..];
+        }
+    }
+    block[prose_start..].contains(r"\n")
+}
+
 fn is_atx_heading(structural: &str) -> bool {
     let hashes = structural.bytes().take_while(|byte| *byte == b'#').count();
     (1..=6).contains(&hashes)

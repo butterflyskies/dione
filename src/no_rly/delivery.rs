@@ -3,6 +3,8 @@
 use crate::{
     contradictionary::DiaryRecord,
     discord::{FenceContext, chunker::FenceChunkError},
+    oneshot::classify_rest_error,
+    slack::SlackRuntimeErrorKind,
 };
 use serde::{Serialize, Serializer};
 use serenity::model::id::{ChannelId, MessageId};
@@ -14,9 +16,39 @@ pub enum DeliveryCause {
     /// Current policy denied the destination.
     #[error("channel {0} is not a permitted outbound target")]
     OutboundDenied(ChannelId),
+    /// Discord could not say whether the destination is a permitted thread.
+    #[error("could not look up channel {channel} at Discord, so it stays refused: {source}")]
+    OutboundLookup {
+        /// The channel looked up.
+        channel: ChannelId,
+        /// Original Discord error.
+        #[source]
+        source: Box<serenity::Error>,
+    },
+    /// A held reply could not claim its target: another seat is answering it,
+    /// or the coordinator that refuses when unreachable could not be reached.
+    #[error("{0}")]
+    Claim(String),
     /// Fence-preserving chunking could not fit the message.
     #[error(transparent)]
     Chunking(#[from] FenceChunkError),
+    /// Splitting the message would leave hand-written marker syntax at the end
+    /// of a part, where a reader takes it for one Dione attached.
+    #[error(
+        "part {part} of this message would end in a raw sentex locator; put the locator inside quoted or fenced content, or move it"
+    )]
+    SentexEndsChunk {
+        /// One-based position of the first such part.
+        part: usize,
+    },
+    /// A forum post opens with one message, and this text doesn't make one.
+    #[error(
+        "a forum post opens with one Discord message, and this text makes {parts}, so nothing was posted: it needs some text, and what doesn't fit can go in replies in the post"
+    )]
+    ForumPostSize {
+        /// How many messages the text makes.
+        parts: usize,
+    },
     /// Discord rejected a chunk.
     #[error("failed to send chunk {index}: {source}")]
     ChunkSend {
@@ -35,6 +67,36 @@ pub enum DeliveryCause {
     /// A Slack reply posted some chunks, and a later one failed.
     #[error(transparent)]
     SlackPartial(crate::slack::SlackPartialFailure),
+}
+
+impl DeliveryCause {
+    /// Whether the send stopped without reporting what it posted. The Slack
+    /// bridge posts from its own task, so a panic there arrives as an error.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Slack(error) if matches!(error.kind, SlackRuntimeErrorKind::ReplyTask(_)))
+    }
+
+    /// True when a failed Discord send cannot prove that no message was
+    /// created, so the sender has to look before sending again.
+    pub(crate) fn may_have_posted(&self) -> bool {
+        match self {
+            // A body that will not decode follows a 2xx: the message exists.
+            // The empty token is safe here, as the detail is dropped.
+            Self::ChunkSend { source, .. } => {
+                matches!(**source, serenity::Error::Json(_))
+                    || classify_rest_error(source, "").class.post_is_ambiguous()
+            }
+            Self::OutboundDenied(_)
+            | Self::OutboundLookup { .. }
+            | Self::Claim(_)
+            | Self::Chunking(_)
+            | Self::SentexEndsChunk { .. }
+            | Self::ForumPostSize { .. }
+            | Self::SlackUnavailable
+            | Self::Slack(_)
+            | Self::SlackPartial(_) => false,
+        }
+    }
 }
 
 /// At least one message published by an attempt, in delivery order:
@@ -159,6 +221,14 @@ impl DeliverError {
         match self {
             Self::Total(failure) => &failure.cause,
             Self::Partial(failure) => &failure.cause,
+        }
+    }
+
+    /// The cause alone, once the retry state is no longer wanted.
+    pub(crate) fn into_cause(self) -> DeliveryCause {
+        match self {
+            Self::Total(failure) => failure.cause,
+            Self::Partial(failure) => failure.cause,
         }
     }
 

@@ -14,8 +14,11 @@
 
 use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind, content_hash},
-    discord::verified_action::{
-        EventContext, LifecycleAdmissionFacts, LifecycleProvenance, effective_user_id,
+    discord::{
+        phantom_alarm::PhantomAlarms,
+        verified_action::{
+            EventContext, LifecycleAdmissionFacts, LifecycleProvenance, effective_user_id,
+        },
     },
     rate_limiter::ChannelRef,
 };
@@ -23,7 +26,11 @@ use serenity::model::{
     Timestamp,
     id::{ChannelId, MessageId, UserId, WebhookId},
 };
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::time::Instant;
 
 const ACTIVE_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -71,12 +78,41 @@ struct ActiveRecord {
 #[derive(Debug)]
 struct Tombstone {
     binding: Binding,
-    lineage_confirmed: bool,
+    cause: TerminalCause,
     terminal_at: Instant,
     expires_at: Instant,
 }
 
+/// A Discord message found in the durable inbox at startup. An earlier process
+/// admitted it, and that record is gone (#355).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedMessage {
+    pub(crate) channel_id: ChannelId,
+    pub(crate) message_id: MessageId,
+    pub(crate) content_hash: String,
+}
+
+/// Why a message id left the active set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalCause {
+    /// An admitted message was deleted.
+    Deleted,
+    /// An admitted message expired or was evicted for capacity.
+    Retired,
+    /// A delete arrived for a message this ledger never admitted.
+    UnadmittedDelete,
+}
+
+impl Tombstone {
+    fn lineage_confirmed(&self) -> bool {
+        self.cause != TerminalCause::UnadmittedDelete
+    }
+}
+
 struct LedgerState {
+    /// Messages that may be admitted again, by `(channel, message)`, with the
+    /// hash of the newest text that was queued.
+    queued: HashMap<(ChannelId, MessageId), String>,
     active: HashMap<MessageId, ActiveRecord>,
     tombstones: HashMap<MessageId, Tombstone>,
     next_admission_order: u64,
@@ -85,6 +121,7 @@ struct LedgerState {
 impl Default for LedgerState {
     fn default() -> Self {
         Self {
+            queued: HashMap::new(),
             active: HashMap::new(),
             tombstones: HashMap::new(),
             next_admission_order: 1,
@@ -99,6 +136,8 @@ pub enum VerifyResult {
         channel: ChannelRef,
     },
     Unknown,
+    /// The message was admitted in the claimed channel and then deleted.
+    Deleted,
     Expired,
     ChannelMismatch {
         admitted_channel: ChannelRef,
@@ -140,17 +179,17 @@ impl LifecycleSnapshot {
         effective_user_id(self.provenance.as_ref(), self.actor_id)
     }
 
-    /// The parent sender a reply may be attributed to: `None` when the
-    /// represented sender could not be resolved, otherwise the effective
-    /// participant.
+    /// The parent sender a reply may be attributed to: `None` when the sender
+    /// is unknown, otherwise the effective participant.
     pub(crate) fn attributable_user_id(&self) -> Option<UserId> {
-        match self.provenance {
-            Some(LifecycleProvenance::Unavailable) => None,
-            _ => Some(self.effective_user_id()),
-        }
+        self.provenance
+            .as_ref()
+            .is_none_or(LifecycleProvenance::sender_known)
+            .then(|| self.effective_user_id())
     }
 
-    /// Returns the verified transport-aware author class captured at admission.
+    /// Returns the transport-aware author class captured at admission. A
+    /// webhook of an unknown creator is `Unknown`.
     pub(crate) fn author_kind(&self) -> SourceAuthorKind {
         self.author_kind
     }
@@ -184,6 +223,22 @@ impl TransitionResult {
     }
 }
 
+/// The operator's receipt for an event that can't be recorded and so isn't
+/// delivered (#355). A lock that a panic broke stays broken, so every later
+/// event is lost too, until a restart. IDs only, never the text.
+fn cannot_record(
+    message_id: MessageId,
+    channel_id: ChannelId,
+    reason: &'static str,
+) -> TransitionResult {
+    tracing::error!(
+        %message_id, %channel_id, reason,
+        "Dione can't record a Discord message, edit or deletion, and it delivers none that it \
+         can't record. Restart Dione, or it will miss later ones too"
+    );
+    TransitionResult::Unavailable
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceDeliveryFailure {
     Unavailable,
@@ -196,6 +251,8 @@ pub struct IngressLedger {
     tombstone_retention: Duration,
     max_active: usize,
     max_tombstones: usize,
+    /// Alarms about targets this ledger didn't know, so repeats can be counted.
+    pub(crate) phantom_alarms: Arc<PhantomAlarms>,
     #[cfg(test)]
     observed_verifications: Mutex<Vec<VerifyResult>>,
 }
@@ -208,6 +265,7 @@ impl Default for IngressLedger {
             tombstone_retention: TOMBSTONE_RETENTION,
             max_active: DEFAULT_MAX_ACTIVE,
             max_tombstones: DEFAULT_MAX_TOMBSTONES,
+            phantom_alarms: Arc::default(),
             #[cfg(test)]
             observed_verifications: Mutex::new(Vec::new()),
         }
@@ -217,6 +275,31 @@ impl Default for IngressLedger {
 impl IngressLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Remembers the messages that were in the durable inbox at startup, oldest
+    /// first. This admits none of them: see [`queued_hash`](Self::queued_hash).
+    pub(crate) fn note_queued(&self, messages: Vec<QueuedMessage>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.queued.extend(messages.into_iter().map(|message| {
+                (
+                    (message.channel_id, message.message_id),
+                    message.content_hash,
+                )
+            }));
+        }
+    }
+
+    /// The hash of the text a message had in the durable inbox at startup, or
+    /// `None` if it wasn't there. Only such a message may be admitted again,
+    /// after it is fetched and checked against today's rules.
+    pub(crate) fn queued_hash(
+        &self,
+        message_id: MessageId,
+        channel_id: ChannelId,
+    ) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        state.queued.get(&(channel_id, message_id)).cloned()
     }
 
     /// Compatibility constructor for direct admitted Discord messages.
@@ -322,11 +405,11 @@ impl IngressLedger {
             context,
         };
         let Ok(mut state) = self.state.lock() else {
-            return TransitionResult::Unavailable;
+            return cannot_record(message_id, channel_id, "ledger-broken");
         };
         self.cleanup(&mut state, now);
         if let Some(tombstone) = state.tombstones.get(&message_id) {
-            if tombstone.binding == binding || tombstone.lineage_confirmed {
+            if tombstone.binding == binding || tombstone.lineage_confirmed() {
                 return TransitionResult::Rejected;
             }
             state.tombstones.remove(&message_id);
@@ -345,7 +428,7 @@ impl IngressLedger {
             };
         }
         let Some(next_admission_order) = state.next_admission_order.checked_add(1) else {
-            return TransitionResult::Unavailable;
+            return cannot_record(message_id, channel_id, "ledger-out-of-numbers");
         };
         let admission_order = state.next_admission_order;
         state.next_admission_order = next_admission_order;
@@ -357,7 +440,14 @@ impl IngressLedger {
                 .map(|(id, _)| *id)
             && let Some(record) = state.active.remove(&oldest)
         {
-            self.insert_tombstone(&mut state, oldest, record.binding, true, now, now);
+            self.insert_tombstone(
+                &mut state,
+                oldest,
+                record.binding,
+                TerminalCause::Retired,
+                now,
+                now,
+            );
         }
         let record = ActiveRecord {
             binding,
@@ -457,7 +547,7 @@ impl IngressLedger {
     ) -> TransitionResult {
         let now = Instant::now();
         let Ok(mut state) = self.state.lock() else {
-            return TransitionResult::Unavailable;
+            return cannot_record(message_id, binding.channel_id, "ledger-broken");
         };
         self.cleanup(&mut state, now);
         let Some(record) = state.active.get_mut(&message_id) else {
@@ -506,7 +596,7 @@ impl IngressLedger {
             context,
         };
         let Ok(mut state) = self.state.lock() else {
-            return TransitionResult::Unavailable;
+            return cannot_record(message_id, channel_id, "ledger-broken");
         };
         self.cleanup(&mut state, now);
         let Some(record) = state.active.get(&message_id) else {
@@ -517,7 +607,14 @@ impl IngressLedger {
                     TransitionResult::Rejected
                 };
             }
-            self.insert_tombstone(&mut state, message_id, binding, false, now, now);
+            self.insert_tombstone(
+                &mut state,
+                message_id,
+                binding,
+                TerminalCause::UnadmittedDelete,
+                now,
+                now,
+            );
             return TransitionResult::Rejected;
         };
         if record.binding != binding {
@@ -527,7 +624,14 @@ impl IngressLedger {
             return TransitionResult::Unavailable;
         };
         let snapshot = Self::snapshot(message_id, &record);
-        self.insert_tombstone(&mut state, message_id, record.binding, true, now, now);
+        self.insert_tombstone(
+            &mut state,
+            message_id,
+            record.binding,
+            TerminalCause::Deleted,
+            now,
+            now,
+        );
         TransitionResult::Admitted(snapshot)
     }
 
@@ -544,7 +648,16 @@ impl IngressLedger {
                     VerifyResult::Expired
                 } else {
                     match state.active.get(&message_id) {
-                        None => VerifyResult::Unknown,
+                        None => match state.tombstones.get(&message_id) {
+                            Some(tombstone)
+                                if tombstone.cause == TerminalCause::Deleted
+                                    && tombstone.binding.channel_id == claimed_channel
+                                    && tombstone.expires_at > now =>
+                            {
+                                VerifyResult::Deleted
+                            }
+                            _ => VerifyResult::Unknown,
+                        },
                         Some(record) if record.binding.channel_id == claimed_channel => {
                             VerifyResult::Admitted {
                                 channel: ChannelRef::new(record.binding.channel_id.to_string()),
@@ -672,7 +785,7 @@ impl IngressLedger {
                 state,
                 message_id,
                 record.binding,
-                true,
+                TerminalCause::Retired,
                 record.expires_at,
                 now,
             );
@@ -684,7 +797,7 @@ impl IngressLedger {
         state: &mut LedgerState,
         message_id: MessageId,
         binding: Binding,
-        lineage_confirmed: bool,
+        cause: TerminalCause,
         terminal_at: Instant,
         now: Instant,
     ) {
@@ -705,7 +818,7 @@ impl IngressLedger {
             message_id,
             Tombstone {
                 binding,
-                lineage_confirmed,
+                cause,
                 terminal_at,
                 expires_at,
             },
@@ -715,10 +828,17 @@ impl IngressLedger {
     fn snapshot(message_id: MessageId, record: &ActiveRecord) -> LifecycleSnapshot {
         let (author_kind, provenance) = match &record.lineage {
             StoredLineage::Direct(kind) => ((*kind).into(), None),
-            StoredLineage::Verified(facts) => (
-                SourceAuthorKind::VerifiedWebhook,
-                Some(facts.provenance().clone()),
-            ),
+            StoredLineage::Verified(facts) => {
+                let provenance = facts.provenance();
+                // The attention store saves this, so it has no value of its own.
+                let kind = match provenance {
+                    LifecycleProvenance::Unverified => SourceAuthorKind::Unknown,
+                    LifecycleProvenance::AppOnly { .. }
+                    | LifecycleProvenance::Represented { .. }
+                    | LifecycleProvenance::Unavailable => SourceAuthorKind::VerifiedWebhook,
+                };
+                (kind, Some(provenance.clone()))
+            }
         };
         LifecycleSnapshot {
             channel_id: record.binding.channel_id,
@@ -755,6 +875,7 @@ mod tests {
             tombstone_retention: TOMBSTONE_RETENTION,
             max_active,
             max_tombstones: 2,
+            phantom_alarms: Arc::default(),
             observed_verifications: Mutex::new(Vec::new()),
         }
     }
@@ -827,7 +948,9 @@ mod tests {
             ChannelId::new(100),
             GuildId::new(200),
             WebhookId::new(400),
-            LifecycleProvenance::AppOnly,
+            LifecycleProvenance::AppOnly {
+                creator: UserId::new(600),
+            },
         );
         let TransitionResult::Admitted(app_only) =
             admit_verified(&app_only_ledger, app_only_facts, "hello", 10)
@@ -970,6 +1093,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn verify_reports_deleted_only_for_admitted_deletes_in_the_claimed_channel() {
+        let ledger = IngressLedger::new();
+        ledger.note_admitted(MessageId::new(10), ChannelId::new(100), UserId::new(1), "a");
+        ledger.transition_delete(
+            MessageId::new(10),
+            ChannelId::new(100),
+            EventContext::DirectMessage,
+        );
+        ledger.transition_delete(
+            MessageId::new(11),
+            ChannelId::new(100),
+            EventContext::DirectMessage,
+        );
+
+        assert_eq!(
+            ledger.verify(MessageId::new(10), ChannelId::new(100)),
+            VerifyResult::Deleted
+        );
+        assert_eq!(
+            ledger.verify(MessageId::new(10), ChannelId::new(200)),
+            VerifyResult::Unknown,
+            "a deleted id claimed in another channel is not this deletion"
+        );
+        assert_eq!(
+            ledger.verify(MessageId::new(11), ChannelId::new(100)),
+            VerifyResult::Unknown,
+            "a delete for a never-admitted message is not a known deletion"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn tombstone_retention_is_bounded_to_one_day() {
         let ledger = ledger(2);
@@ -1044,6 +1198,75 @@ mod tests {
             ledger.transition_delete(MessageId::new(10), ChannelId::new(100), guild),
             TransitionResult::Duplicate
         );
+    }
+
+    /// #355: an event that can't be recorded isn't delivered, and the log says so.
+    #[test]
+    fn a_broken_ledger_delivers_nothing_and_says_so_for_each_event() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ledger = IngressLedger::new();
+        std::thread::scope(|scope| {
+            let broken = scope.spawn(|| {
+                let _state = ledger.state.lock().unwrap();
+                panic!("break the ledger's lock");
+            });
+            assert!(broken.join().is_err());
+        });
+
+        let log = Log::default();
+        let writer = log.clone();
+        crate::harness::test_support::ask_every_subscriber();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                admit_direct(&ledger, 10, "text-canary")
+                    .admitted()
+                    .is_none()
+            );
+            assert!(
+                admit_direct(&ledger, 11, "text-canary")
+                    .admitted()
+                    .is_none()
+            );
+            assert!(
+                ledger
+                    .transition_delete(
+                        MessageId::new(12),
+                        ChannelId::new(100),
+                        EventContext::of(None),
+                    )
+                    .admitted()
+                    .is_none()
+            );
+        });
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let receipts: Vec<&str> = log.lines().collect();
+        assert_eq!(receipts.len(), 3, "{log}");
+        for (receipt, id) in receipts.iter().zip([10, 11, 12]) {
+            assert!(receipt.contains("ERROR"), "{log}");
+            assert!(
+                receipt.contains(&format!("message_id={id} channel_id=100")),
+                "{log}"
+            );
+            assert!(receipt.contains("ledger-broken"), "{log}");
+        }
+        assert!(!log.contains("text-canary"), "{log}");
     }
 
     #[test]
@@ -1262,7 +1485,9 @@ mod tests {
                     ChannelId::new(100),
                     GuildId::new(200),
                     WebhookId::new(400),
-                    LifecycleProvenance::AppOnly,
+                    LifecycleProvenance::AppOnly {
+                        creator: UserId::new(600),
+                    },
                 ),
                 "original",
                 10,
@@ -1276,7 +1501,9 @@ mod tests {
                     ChannelId::new(100),
                     GuildId::new(200),
                     WebhookId::new(400),
-                    LifecycleProvenance::AppOnly,
+                    LifecycleProvenance::AppOnly {
+                        creator: UserId::new(600),
+                    },
                 ),
                 MessageId::new(11),
                 ChannelId::new(100),
@@ -1320,7 +1547,7 @@ mod tests {
                 ChannelId::new(channel),
                 GuildId::new(guild),
                 WebhookId::new(webhook),
-                LifecycleProvenance::AppOnly,
+                LifecycleProvenance::AppOnly { creator: UserId::new(600) },
             );
             let raw_message = MessageId::new(if dimension == 0 { alternate(message) } else { message });
             let raw_channel = ChannelId::new(if dimension == 1 { alternate(channel) } else { channel });

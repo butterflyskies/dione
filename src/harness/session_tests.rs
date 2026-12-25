@@ -117,13 +117,12 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
     let barrier = Arc::new(Notify::new());
     let (peer, mut received) = peer(listener, barrier.clone());
     let process = CancellationToken::new();
-    let delivery = DeliveryConfig {
-        preamble_mode: crate::config::PreambleMode::Always,
-        preamble_template: crate::config::PreambleTemplate::new("session preamble"),
-        ..DeliveryConfig::default()
-    };
+    let (_settings, published) = watch::channel(crate::config::test_preamble_config(
+        crate::config::PreambleMode::Always,
+        "session preamble",
+    ));
     let running = session
-        .start(&delivery, Arc::new(Guard), process.clone())
+        .start(published, Arc::new(Guard), process.clone())
         .await
         .unwrap();
     wait_for_worker(&connection).await;
@@ -222,7 +221,7 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
 }
 
 #[tokio::test]
-async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
+async fn harness_session_keeps_lock_while_the_worker_retries_until_shutdown() {
     let dir = TempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
     let state = root.join("state");
@@ -243,9 +242,14 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
         panic!("prepared a Codex session");
     };
     let queue = codex.codex_admission();
+    let live = session.connection().live_delivery().unwrap().clone();
     let process = CancellationToken::new();
     let running = session
-        .start(&DeliveryConfig::default(), Arc::new(Guard), process.clone())
+        .start(
+            crate::config::subscribe_config(),
+            Arc::new(Guard),
+            process.clone(),
+        )
         .await
         .unwrap();
     // The inbox is written through its pinned directory, so a renamed state
@@ -255,9 +259,14 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
         .await;
     // The session's own handles alone must keep the lock.
     drop(queue);
-    timeout(Duration::from_secs(5), process.cancelled())
-        .await
-        .expect("worker failure requests process shutdown");
+    timeout(Duration::from_secs(5), async {
+        while live.status()["state"] != "retrying" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("live delivery reports the failed save");
+    assert!(!process.is_cancelled(), "a failed save keeps Dione up");
     assert!(
         crate::codex::CodexEventQueue::load(
             &state,
@@ -267,7 +276,7 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
             ))
         )
         .is_err(),
-        "running session retains the inbox lock after worker exit"
+        "running session retains the inbox lock while the worker retries"
     );
     running.shutdown().await.unwrap();
     assert!(
@@ -416,7 +425,11 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
     );
     let process = CancellationToken::new();
     let running = session
-        .start(&DeliveryConfig::default(), Arc::new(Guard), process.clone())
+        .start(
+            crate::config::subscribe_config(),
+            Arc::new(Guard),
+            process.clone(),
+        )
         .await
         .unwrap();
     assert!(!process.is_cancelled());

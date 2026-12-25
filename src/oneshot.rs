@@ -14,7 +14,8 @@
 //! 2. `GET /users/@me` — the bot user id must equal `--expect-identity`;
 //! 3. outbound target gate against `[[channels]]` with empty gateway state;
 //! 4. chunk count under `delivery.{text_chunk_limit,chunk_mode}`;
-//! 5. pre-send pipeline (when enabled) and the contradictionary judge.
+//! 5. pre-send pipeline (when enabled) and the contradictionary judge;
+//! 6. no part may end in a hand-written evidence marker.
 //!
 //! The binary prints exactly one JSON object ([`Outcome::to_json`]) on
 //! stdout and maps [`Outcome::exit_code`] to the process status.
@@ -22,11 +23,12 @@
 use crate::{
     config::{ConfigError, LoadedConfig, ReadOnlyConfigError},
     discord::{chunk_preserving_fences, messaging::effective_chunking},
+    evidence::has_terminal_sentex_syntax,
     gate::OutboundGate,
     no_rly::Verdict,
     pre_send::{
         self, ChannelType, Decided, HookContext, OutboundDestination, PipelineError,
-        observe_pipeline,
+        production_pipeline,
     },
     state::SharedState,
 };
@@ -319,12 +321,7 @@ pub fn redacted_config_error(config_path: &Utf8Path, error: &ReadOnlyConfigError
             format!("config file not found at {path}")
         }
         ReadOnlyConfigError::Config(ConfigError::Parse(parse)) => {
-            let location = parse
-                .span()
-                .and_then(|span| line_col_at(config_path, span.start))
-                .map(|(line, col)| format!(" at line {line}, column {col}"))
-                .unwrap_or_default();
-            format!("{config_path}: TOML parse error{location} (source excerpt withheld)")
+            format!("{config_path}: {parse} (source excerpt withheld)")
         }
         ReadOnlyConfigError::Config(ConfigError::Io(io)) => {
             format!("{config_path}: I/O error reading config ({:?})", io.kind())
@@ -336,19 +333,6 @@ pub fn redacted_config_error(config_path: &Utf8Path, error: &ReadOnlyConfigError
             format!("{config_path}: configuration generation counter exhausted")
         }
     }
-}
-
-/// 1-based line/column of byte `offset` in the file at `path`, computed
-/// locally so no file content leaves this function.
-fn line_col_at(path: &Utf8Path, offset: usize) -> Option<(usize, usize)> {
-    let bytes = std::fs::read(path.as_std_path()).ok()?;
-    let offset = offset.min(bytes.len());
-    let line = bytes[..offset].iter().filter(|b| **b == b'\n').count() + 1;
-    let line_start = bytes[..offset]
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |i| i + 1);
-    Some((line, offset - line_start + 1))
 }
 
 // ── Preflight steps ─────────────────────────────────────────────────────────
@@ -504,7 +488,7 @@ pub fn judge_message(
         .raw
         .pre_send
         .enabled
-        .then(|| observe_pipeline(Vec::new()))
+        .then(production_pipeline)
         .transpose()
         .map_err(|e| {
             Refusal::new(
@@ -534,6 +518,29 @@ pub fn judge_message(
         ));
     }
     Ok(final_text)
+}
+
+/// Step 6: refuses the whole send if any part would end in a hand-written
+/// evidence marker, as `reply` does (#1132). A reader takes a marker there for
+/// one Dione attached. It checks every part before the first is posted.
+/// `reply` does this in `reject_sentex_chunk_ends`: change both together.
+pub fn refuse_marker_ends(chunks: &[String]) -> Result<(), Refusal> {
+    let Some(index) = chunks
+        .iter()
+        .position(|chunk| has_terminal_sentex_syntax(chunk))
+    else {
+        return Ok(());
+    };
+    let place = match chunks.len() {
+        1 => "the message ends".to_owned(),
+        parts => format!("part {} of {parts} would end", index + 1),
+    };
+    Err(Refusal::new(
+        Reason::ContradictionaryBounce,
+        format!(
+            "{place} in a hand-written evidence marker, which readers take for one Dione attached; put it in backticks or move it, then resend"
+        ),
+    ))
 }
 
 /// The refusal for a pre-send pipeline that failed to run.
@@ -675,6 +682,7 @@ async fn run_inner(
     } else {
         chunk_message(config, &final_text, request.allow_multi_chunk)?
     };
+    refuse_marker_ends(&chunks)?;
     let nonces = chunk_nonces(request.nonce.as_deref(), chunks.len())?;
 
     if request.dry_run {
@@ -806,6 +814,8 @@ pub struct RestFailure {
 /// HTTP status to failure class.
 pub fn classify_status(status: u16) -> FailureClass {
     match status {
+        // Discord gave up waiting; it may have read the whole request first.
+        408 => FailureClass::Timeout,
         429 => FailureClass::RateLimited,
         500..=599 => FailureClass::ServerError,
         _ => FailureClass::ClientError,
@@ -1095,6 +1105,70 @@ mod tests {
         );
     }
 
+    /// #1009: the hooks Dione itself runs. They only log, and never the text.
+    #[test]
+    fn pre_send_runs_the_production_hooks_and_sends_the_text_unchanged() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let text = "\u{26A0}\u{FE0F} **dione** blocked on issue 12345";
+        for enabled in [true, false] {
+            let config = config_with("42", |raw| raw.pre_send.enabled = enabled);
+            let log = Log::default();
+            let writer = log.clone();
+            crate::harness::test_support::ask_every_subscriber();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let sent = tracing::subscriber::with_default(subscriber, || {
+                judge_message(&config, 42, &identity(), text)
+            });
+            assert_eq!(sent.unwrap(), text);
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(log.contains("status-lint/missing-link"), enabled, "{log}");
+            assert!(!log.contains("12345"), "{log}");
+        }
+    }
+
+    #[test]
+    fn only_a_marker_at_the_end_of_a_part_is_refused() {
+        let marker = "[\u{1F50D}=v3:claim:DA]";
+        let refused = |parts: &[String]| refuse_marker_ends(parts).err();
+        for text in [
+            format!("{marker} is in the middle"),
+            format!("in code `{marker}`"),
+            format!("> quoted {marker}"),
+        ] {
+            assert_eq!(refused(std::slice::from_ref(&text)), None, "{text}");
+        }
+        let single = refused(&[format!("claim {marker} \n")]).unwrap();
+        assert_eq!(single.reason, Reason::ContradictionaryBounce);
+        assert!(single.detail.starts_with("the message ends in"));
+        assert!(!single.retryable && !single.delivery_ambiguous);
+        let split = refused(&[
+            "one".to_owned(),
+            format!("two {marker}"),
+            "three".to_owned(),
+        ]);
+        assert!(
+            split
+                .unwrap()
+                .detail
+                .starts_with("part 2 of 3 would end in")
+        );
+    }
+
     #[test]
     fn retryable_table_covers_every_reason_and_status() {
         // Deterministic refusals: never retryable, whatever the detail.
@@ -1194,6 +1268,7 @@ mod tests {
             (401, ClientError),
             (403, ClientError),
             (404, ClientError),
+            (408, Timeout),
             (429, RateLimited),
             (500, ServerError),
             (502, ServerError),

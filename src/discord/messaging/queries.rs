@@ -1,8 +1,11 @@
 //! Authorized Discord reads, message observations, and attachment downloads.
 
 use super::{
-    super::ids::{actor_ref, conversation_ref, message_ref},
-    MessagingCtx, MessagingError, MessagingErrorKind, check_outbound,
+    super::{
+        events::{forwarded_snapshot, judge_forward},
+        ids::{actor_ref, conversation_ref, message_ref},
+    },
+    MessagingCtx, MessagingError, MessagingErrorKind, check_outbound, parse_reaction_type,
 };
 use crate::{
     config::LoadedConfig,
@@ -14,6 +17,7 @@ use crate::{
             ReferenceObservation, ReferenceRelation, ResolvedReference, SenderObservation,
             UnavailableReason,
         },
+        events::RichEmbeds,
     },
     evidence::{OfferedSentex, parse_offered_sentexes},
     http_bounds::{CappedReadError, read_capped},
@@ -24,13 +28,16 @@ use camino::{Utf8Path, Utf8PathBuf};
 use chrono::Utc;
 use serde::Serialize;
 use serenity::{
-    http::MessagePagination,
+    http::{LightMethod, MessagePagination, Request, Route},
     model::{
-        channel::{Attachment, Message, MessageReference, MessageReferenceKind, MessageType},
+        channel::{
+            Attachment, Message, MessageReference, MessageReferenceKind, MessageType, ReactionType,
+        },
         id::{ApplicationId, ChannelId, GuildId, MessageId, UserId, WebhookId},
+        user::User,
     },
 };
-use std::io;
+use std::{collections::BTreeSet, io};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
@@ -61,6 +68,9 @@ pub enum ObservationErrorKind {
     /// A page contains a message from another channel.
     #[error("expected page channel {0}")]
     PageChannel(ChannelId),
+    /// A page of people who reacted brought nobody after the last one.
+    #[error("the list of people who reacted doesn't continue after user {0}")]
+    ReactionPage(UserId),
     /// The provider timestamp cannot be represented as RFC 3339.
     #[error("timestamp cannot be formatted as RFC 3339")]
     TimestampFormat,
@@ -117,9 +127,39 @@ fn check_page_channel(messages: &[Message], channel_id: ChannelId) -> Result<(),
 pub struct MessageView {
     content: String,
     timestamp: Timestamp,
+    embeds: RichEmbeds,
     offered_sentexes: Vec<OfferedSentex>,
     native: DiscordNativeObservation,
     origin: ObservationOrigin,
+    forwarded: Option<ForwardedView>,
+    reactions: Vec<ReactionCount>,
+}
+
+/// One emoji's reactions, as the message itself reports them.
+#[derive(Debug, Serialize)]
+pub struct ReactionCount {
+    /// A Unicode emoji, or `<:name:id>` for a custom one, as `react` takes it.
+    /// The name is `deleted` if the emoji no longer exists.
+    pub emoji: String,
+    /// How many reacted with it, super reactions included.
+    pub count: u64,
+    /// Whether this bot is one of them.
+    pub me: bool,
+}
+
+/// The copy of another message that a forward carries.
+#[derive(Debug)]
+pub(crate) struct ForwardedView {
+    text: String,
+    attachments: Vec<Attachment>,
+    withheld: bool,
+}
+impl ForwardedView {
+    /// Returns the forwarded text and files, or `None` when the ignore list
+    /// keeps them out.
+    pub(crate) fn shown(&self) -> Option<(&str, &[Attachment])> {
+        (!self.withheld).then_some((self.text.as_str(), self.attachments.as_slice()))
+    }
 }
 
 /// Why a Discord timestamp has no exact instant.
@@ -163,14 +203,43 @@ impl MessageView {
         Ok(Self {
             native: DiscordNativeObservation::capture(message),
             origin,
+            reactions: message
+                .reactions
+                .iter()
+                .map(|reaction| ReactionCount {
+                    emoji: match &reaction.reaction_type {
+                        // Discord sends no name for a deleted emoji. The ID
+                        // tells it apart, and `get_reactions` needs some name.
+                        ReactionType::Custom {
+                            animated,
+                            id,
+                            name: None,
+                        } => format!("<{}:deleted:{id}>", if *animated { "a" } else { "" }),
+                        named => named.to_string(),
+                    },
+                    count: reaction.count,
+                    me: reaction.me || reaction.me_burst,
+                })
+                .collect(),
+            // Withheld until `check_forwards` has looked up the original author.
+            forwarded: forwarded_snapshot(message).map(|snapshot| ForwardedView {
+                text: snapshot.content.clone(),
+                attachments: snapshot.attachments.clone(),
+                withheld: !config.ignored_ids.is_empty(),
+            }),
             content: message.content.clone(),
             timestamp,
+            embeds: RichEmbeds::from_discord(&message.embeds),
             offered_sentexes: if config.delivery.evidence_markers_enabled {
                 parse_offered_sentexes(&message.content, message.author.id)
             } else {
                 Vec::new()
             },
         })
+    }
+    /// Returns the reactions on the message when it was read.
+    pub fn reactions(&self) -> &[ReactionCount] {
+        &self.reactions
     }
     /// Returns the message identity.
     pub fn id(&self) -> MessageId {
@@ -196,6 +265,10 @@ impl MessageView {
     pub fn attachments(&self) -> &[Attachment] {
         &self.native.attachments
     }
+    /// Returns the shown rich embeds in Discord's order.
+    pub(crate) fn embeds(&self) -> &RichEmbeds {
+        &self.embeds
+    }
     /// Returns the referenced message identity, preferring the explicit reference.
     pub fn reply_to_message_id(&self) -> Option<MessageId> {
         self.native
@@ -216,9 +289,37 @@ impl MessageView {
             .as_ref()
             .map(|reference| reference.author_id)
     }
+    /// Returns what the message forwards, when it is a forward.
+    pub(crate) fn forwarded(&self) -> Option<&ForwardedView> {
+        self.forwarded.as_ref()
+    }
     pub(crate) fn offered_sentexes(&self) -> &[OfferedSentex] {
         &self.offered_sentexes
     }
+}
+
+/// Shows each forward whose original author can be found and isn't ignored.
+/// The lookups run together, so a page waits for one timeout at most.
+pub(super) async fn check_forwards(ctx: &MessagingCtx, messages: Vec<&mut MessageView>) {
+    let mut checks = Vec::new();
+    for message in messages {
+        checks.push(check_forward(ctx, message));
+    }
+    futures_util::future::join_all(checks).await;
+}
+
+async fn check_forward(ctx: &MessagingCtx, message: &mut MessageView) {
+    let Some(forwarded) = message.forwarded.as_mut().filter(|view| view.withheld) else {
+        return;
+    };
+    forwarded.withheld = judge_forward(
+        &ctx.config,
+        &ctx.ingress_ledger,
+        &ctx.http,
+        message.native.reference.as_ref(),
+    )
+    .await
+    .drops();
 }
 
 fn sorted_messages(
@@ -323,8 +424,10 @@ pub async fn fetch_messages(
         .http
         .get_messages(channel_id, direction.pagination(), Some(limit))
         .await;
+    let mut messages = read_page(&ctx.config, channel_id, page, ObservationOrigin::History)?;
+    check_forwards(ctx, messages.iter_mut().collect()).await;
     Ok(FetchedMessages {
-        messages: read_page(&ctx.config, channel_id, page, ObservationOrigin::History)?,
+        messages,
         limit: (!direction.is_recent()).then_some(limit),
         query: DiscordHistoryQuery {
             channel_id,
@@ -342,15 +445,96 @@ pub async fn fetch_pins(
     check_outbound(ctx, channel_id).await?;
 
     let page = ctx.http.get_pins(channel_id).await;
-    read_page(&ctx.config, channel_id, page, ObservationOrigin::Pins)
+    let mut messages = read_page(&ctx.config, channel_id, page, ObservationOrigin::Pins)?;
+    check_forwards(ctx, messages.iter_mut().collect()).await;
+    Ok(messages)
 }
 
-/// Download each available attachment into the inbox, returning successful paths.
+/// The IDs of everyone who reacted to a message with `emoji`, in ID order.
+///
+/// The list is whole or the call fails: callers treat a reaction as an
+/// approval, so a missing name must not look like nobody reacted.
+pub async fn get_reactions(
+    ctx: &MessagingCtx,
+    channel_id: ChannelId,
+    message_id: MessageId,
+    emoji: &str,
+) -> Result<Vec<UserId>, MessagingError> {
+    check_outbound(ctx, channel_id).await?;
+    let reaction = parse_reaction_type(emoji)?.as_data();
+    let mut users = BTreeSet::new();
+    // Discord lists normal (0) and super (1) reactions separately.
+    for kind in ["0", "1"] {
+        let mut after: Option<UserId> = None;
+        loop {
+            let mut params = vec![
+                ("limit", REACTION_PAGE.to_string()),
+                ("type", kind.to_owned()),
+            ];
+            if let Some(after) = after {
+                params.push(("after", after.to_string()));
+            }
+            let route = Route::ChannelMessageReactionEmoji {
+                channel_id,
+                message_id,
+                reaction: &reaction,
+            };
+            let page: Vec<User> = ctx
+                .http
+                .fire(Request::new(route, LightMethod::Get).params(Some(params)))
+                .await
+                .map_err(|error| MessagingError::from(MessagingErrorKind::Discord(error.into())))?;
+            users.extend(page.iter().map(|user| user.id));
+            if page.len() < REACTION_PAGE {
+                break;
+            }
+            let last = page.iter().map(|user| user.id).max();
+            if let Some(after) = after
+                && last <= Some(after)
+            {
+                // Asking again would go on forever, and stopping here would
+                // hide that somebody may be missing.
+                return Err(ObservationError {
+                    channel_id,
+                    message_id,
+                    kind: ObservationErrorKind::ReactionPage(after),
+                }
+                .into());
+            }
+            after = last;
+        }
+    }
+    Ok(users.into_iter().collect())
+}
+
+/// Discord's largest page of reacting users.
+const REACTION_PAGE: usize = 100;
+
+/// What a download saved, and what it could not.
+#[derive(Debug)]
+pub struct Downloaded {
+    /// Inbox paths of the files that were saved.
+    pub saved: Vec<Utf8PathBuf>,
+    /// The attachments that were not saved.
+    pub failed: Vec<FailedDownload>,
+}
+
+/// An attachment that was not saved. It carries no link to the file.
+#[derive(Debug, Serialize)]
+pub struct FailedDownload {
+    /// The file name, sanitized.
+    pub name: String,
+    /// Why it was not saved, in Dione's words.
+    pub reason: &'static str,
+}
+
+/// Download each available attachment into the inbox. One that fails is
+/// reported beside the saved paths.
 pub async fn download_attachment(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
     message_id: MessageId,
-) -> Result<Vec<Utf8PathBuf>, MessagingError> {
+) -> Result<Downloaded, MessagingError> {
     check_outbound(ctx, channel_id).await?;
 
     let msg = match ctx.http.get_message(channel_id, message_id).await {
@@ -360,7 +544,21 @@ pub async fn download_attachment(
 
     check_exact_target(&msg, channel_id, message_id)?;
 
-    if msg.attachments.is_empty() {
+    let mut attachments: Vec<&Attachment> = msg.attachments.iter().collect();
+    if let Some(snapshot) = forwarded_snapshot(&msg)
+        && !judge_forward(
+            &ctx.config,
+            &ctx.ingress_ledger,
+            &ctx.http,
+            msg.message_reference.as_ref(),
+        )
+        .await
+        .drops()
+    {
+        attachments.extend(&snapshot.attachments);
+    }
+
+    if attachments.is_empty() {
         return Err(MessagingErrorKind::NoAttachments.into());
     }
 
@@ -369,28 +567,37 @@ pub async fn download_attachment(
         return Err(MessagingErrorKind::CreateInbox(e).into());
     }
 
-    let mut saved_paths = Vec::new();
+    let mut saved = Vec::new();
+    let mut failed = Vec::new();
 
-    for attachment in &msg.attachments {
+    for attachment in attachments {
         let safe_name = crate::gate::sanitize_filename(&attachment.filename);
         match download_url(&attachment.url).await {
             Ok(bytes) => match save_attachment(&inbox_dir, &safe_name, &bytes).await {
-                Ok(dest) => saved_paths.push(dest),
+                Ok(dest) => saved.push(dest),
                 Err(e) => {
                     tracing::warn!(
                         name = %safe_name,
                         error = %e,
                         "failed to write attachment to inbox"
                     );
+                    failed.push(FailedDownload {
+                        name: safe_name,
+                        reason: "could not be written to the inbox",
+                    });
                 }
             },
             Err(e) => {
                 tracing::warn!(url = %attachment.url, error = %e, "failed to download attachment");
+                failed.push(FailedDownload {
+                    reason: e.reason(),
+                    name: safe_name,
+                });
             }
         }
     }
 
-    Ok(saved_paths)
+    Ok(Downloaded { saved, failed })
 }
 
 async fn save_attachment(
@@ -460,6 +667,20 @@ enum DownloadErrorKind {
     #[error("attachment too large: {bytes} bytes (max {MAX_ATTACHMENT_BYTES})")]
     TooLarge { bytes: u64 },
 }
+impl DownloadError {
+    /// What the caller is told. The error itself names the link to the file,
+    /// so it goes only to the log.
+    fn reason(&self) -> &'static str {
+        match &self.kind {
+            DownloadErrorKind::TooLarge { .. } => "too large",
+            DownloadErrorKind::Request(error) => match error.status().map(|s| s.as_u16()) {
+                Some(404 | 410) => "unavailable: deleted or expired",
+                Some(401 | 403) => "forbidden: the link may have expired",
+                _ => "download failed",
+            },
+        }
+    }
+}
 impl From<reqwest::Error> for DownloadError {
     fn from(source: reqwest::Error) -> Self {
         Self {
@@ -501,7 +722,8 @@ pub async fn get_message(
         .await
         .map_err(|error| MessagingError::from(MessagingErrorKind::Discord(error.into())))?;
     check_exact_target(&message, channel_id, message_id)?;
-    let message = MessageView::from_discord(&ctx.config, &message, ObservationOrigin::Exact)?;
+    let mut message = MessageView::from_discord(&ctx.config, &message, ObservationOrigin::Exact)?;
+    check_forwards(ctx, vec![&mut message]).await;
     let receipt = match ctx.config.vaelii.enabled_url() {
         Some(server_url) => {
             let receipt = crate::vaelii::write_get_message_receipt(
@@ -769,6 +991,7 @@ impl MessageView {
                 Availability::Known(edited_at),
                 self.native.relation(source),
                 Availability::Known(attachments),
+                Availability::Known(self.embeds.clone()),
                 ObservationExtent::new(self.origin),
             ),
         ))
@@ -848,7 +1071,7 @@ mod tests {
     };
     use crate::{
         config::{ChannelConfig, Config},
-        discord::query_wire,
+        discord::{introspection_wire::tests::fixture, query_wire},
         gate::OutboundGate,
         no_rly::consent::ConsentGate,
     };
@@ -1158,6 +1381,7 @@ mod tests {
         )
         .await;
         let (warnings_tx, mut warnings_rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::registry().with(AttachmentWarningCapture(warnings_tx));
         let result = download_attachment(&ctx, ChannelId::new(42), MessageId::new(1))
             .with_subscriber(subscriber)
@@ -1179,11 +1403,13 @@ mod tests {
             "write warning identifies the failed filename: {warnings:?}"
         );
         let result = query_wire::downloaded(result);
-        assert_eq!(
-            result.as_object().unwrap().len(),
-            1,
-            "saved-only response contract"
-        );
+        assert_eq!(result.as_object().unwrap().len(), 2, "{result}");
+        let failed = result["failed"].as_array().expect("failed array");
+        assert_eq!(failed.len(), 2, "{result}");
+        assert_eq!(failed[0]["name"], "missing.png");
+        assert_eq!(failed[0]["reason"], "unavailable: deleted or expired");
+        assert_eq!(failed[1]["reason"], "could not be written to the inbox");
+        assert!(!result.to_string().contains("/bytes/1/1"), "{result}");
         let paths = result["saved"].as_array().expect("saved array");
         assert_eq!(paths.len(), 2, "{result}");
         for (path, index) in paths.iter().zip([0, 3]) {
@@ -1197,6 +1423,251 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    /// A fake Discord with 101 normal reactors and one super reactor, so the
+    /// whole list takes three requests.
+    async fn reaction_fixture() -> (
+        MessagingCtx,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut reader = tokio::io::BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let ids: Vec<u64> = if path.contains("type=1") {
+                    vec![500]
+                } else if path.contains("after=100") {
+                    vec![101]
+                } else {
+                    (1..=100).collect()
+                };
+                captured.lock().unwrap().push(path);
+                let body = serde_json::Value::Array(
+                    ids.iter()
+                        .map(|id| {
+                            serde_json::json!({
+                                "id": id.to_string(), "username": "reactor",
+                                "discriminator": "0", "avatar": null,
+                            })
+                        })
+                        .collect(),
+                )
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let http = serenity::http::HttpBuilder::new("fake")
+            .proxy(format!("http://{address}"))
+            .ratelimiter_disabled(true)
+            .build();
+        let mut raw = Config::default();
+        raw.channels.push(ChannelConfig {
+            id: "42".into(),
+            ..Default::default()
+        });
+        let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), Arc::new(http));
+        (ctx, requests, server)
+    }
+
+    #[tokio::test]
+    async fn reactions_list_every_page_and_super_reactions() {
+        let (ctx, requests, server) = reaction_fixture().await;
+
+        let users = get_reactions(&ctx, ChannelId::new(42), MessageId::new(1), "✅")
+            .await
+            .unwrap();
+
+        let ids: Vec<u64> = users.iter().map(|user| user.get()).collect();
+        assert_eq!(ids, (1..=101).chain([500]).collect::<Vec<_>>());
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    /// Asks a Discord that gives `responses` in turn who reacted.
+    async fn reactions_from(
+        responses: Vec<(&'static str, Value)>,
+    ) -> Result<Vec<UserId>, MessagingError> {
+        let (discord, server) = fixture(responses).await;
+        let ctx = forward_read_ctx(discord.http, None);
+        let users = get_reactions(&ctx, ChannelId::new(42), MessageId::new(1), "✅").await;
+        server.await.unwrap();
+        users
+    }
+
+    fn full_reaction_page() -> (&'static str, Value) {
+        let users: Vec<Value> = (1..=100)
+            .map(|id: u64| {
+                json!({"id": id.to_string(), "username": "reactor",
+                    "discriminator": "0", "avatar": null})
+            })
+            .collect();
+        ("200 OK", json!(users))
+    }
+
+    #[tokio::test]
+    async fn a_repeated_page_of_reactions_is_an_error_not_an_endless_loop() {
+        let error = reactions_from(vec![full_reaction_page(), full_reaction_page()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error.kind,
+                MessagingErrorKind::Observation(ObservationError {
+                    kind: ObservationErrorKind::ReactionPage(after),
+                    ..
+                }) if after.get() == 100
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reactions_fail_as_a_whole_when_a_later_page_fails() {
+        let error = reactions_from(vec![
+            full_reaction_page(),
+            (
+                "500 Internal Server Error",
+                json!({"code": 0, "message": "fixture"}),
+            ),
+        ])
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error.kind, MessagingErrorKind::Discord(_)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reactions_in_an_unlisted_channel_are_refused_without_a_request() {
+        let (ctx, requests, server) = reaction_fixture().await;
+
+        let refused = get_reactions(&ctx, ChannelId::new(99), MessageId::new(1), "✅").await;
+
+        assert!(refused.is_err());
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|path| !path.contains("/reactions/"))
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn a_read_message_shows_its_reactions() {
+        let mut raw = wire_message(
+            1,
+            "ship it?",
+            "2026-08-15T09:00:00.000000+00:00",
+            serde_json::json!([]),
+        );
+        raw["reactions"] = serde_json::json!([{
+            "count": 2, "count_details": {"burst": 0, "normal": 2}, "me": true,
+            "me_burst": false, "emoji": {"id": null, "name": "✅"}, "burst_colors": [],
+        }, {
+            "count": 1, "count_details": {"burst": 0, "normal": 1}, "me": false,
+            "me_burst": false, "emoji": {"id": "123", "name": null}, "burst_colors": [],
+        }]);
+        let message: Message = serde_json::from_value(raw).unwrap();
+        let config = LoadedConfig::from_raw(Config::default());
+        let view = MessageView::from_discord(&config, &message, ObservationOrigin::Exact).unwrap();
+
+        let shown = query_wire::pins(Ok(vec![view]));
+
+        assert_eq!(
+            shown["messages"][0]["reactions"],
+            serde_json::json!([
+                {"emoji": "✅", "count": 2, "me": true},
+                {"emoji": "<:deleted:123>", "count": 1, "me": false},
+            ])
+        );
+        for reaction in shown["messages"][0]["reactions"].as_array().unwrap() {
+            let emoji = reaction["emoji"].as_str().unwrap();
+            assert!(parse_reaction_type(emoji).is_ok(), "{emoji}");
+        }
+    }
+
+    #[tokio::test]
+    async fn attachment_download_that_saves_nothing_is_an_error() {
+        let (ctx, _directory, server) =
+            attachment_download_fixture(vec!["missing.png".into()], false).await;
+        let result = query_wire::downloaded(
+            download_attachment(&ctx, ChannelId::new(42), MessageId::new(1)).await,
+        );
+        assert_eq!(result["error"], "no attachment could be saved", "{result}");
+        assert_eq!(result["failed"][0]["name"], "missing.png");
+        assert!(result["saved"].as_array().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_says_why_without_the_link() {
+        let too_large = MAX_ATTACHMENT_BYTES + 1;
+        for (answer, reason) in [
+            (
+                Some("401 Unauthorized\r\nContent-Length: 0".to_owned()),
+                "forbidden: the link may have expired",
+            ),
+            (
+                Some("403 Forbidden\r\nContent-Length: 0".to_owned()),
+                "forbidden: the link may have expired",
+            ),
+            (
+                Some(format!("200 OK\r\nContent-Length: {too_large}")),
+                "too large",
+            ),
+            // Nobody listens there, so there is no status.
+            (None, "download failed"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/secret-link", listener.local_addr().unwrap());
+            let server = answer.map(|head| {
+                tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 4096];
+                    assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+                    let head = format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                })
+            });
+            let error = download_url(&url).await.unwrap_err();
+            assert_eq!(error.reason(), reason, "{error}");
+            if let Some(server) = server {
+                server.await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -1363,6 +1834,72 @@ mod tests {
             .expect("Vaelii request was sent");
         assert!(request.starts_with("POST /op HTTP/1.1\r\n"));
         discord_server.abort();
+    }
+
+    fn forward_read_ctx(http: Arc<serenity::http::Http>, ignored: Option<&str>) -> MessagingCtx {
+        let mut raw = Config::default();
+        raw.channels.push(ChannelConfig {
+            id: "42".into(),
+            ..Default::default()
+        });
+        raw.access.ignore_from = ignored.into_iter().map(str::to_owned).collect();
+        messaging_ctx_with_http(LoadedConfig::from_raw(raw), http)
+    }
+
+    /// Reads show a forward's text and files (#337), unless the ignore list
+    /// rules out its original author (#373).
+    #[tokio::test]
+    async fn reads_show_a_forward_unless_its_author_is_ignored_or_unknown() {
+        let (http, _requests, server) = fake_discord_http().await;
+        let shown = json!({
+            "content": "forwarded <@999> words",
+            "attachments": [{
+                "name": "notes.bin", "url": "https://cdn.discordapp.com/notes.bin", "size": 2048,
+                "content_type": null,
+            }],
+        });
+        let withheld = json!({"withheld": true});
+        // 9019 forwards a message by 210987654321098765, 9020 a deleted one.
+        for (ignored, id, expected) in [
+            (None, 9019, &shown),
+            (None, 9020, &shown),
+            (Some("600"), 9019, &shown),
+            (Some("600"), 9020, &withheld),
+            (Some("210987654321098765"), 9019, &withheld),
+        ] {
+            let ctx = forward_read_ctx(http.clone(), ignored);
+            let read = || get_message(&ctx, ChannelId::new(42), MessageId::new(id));
+            let v1 = query_wire::retrieved(read().await);
+            assert_eq!(v1["content"], "", "{ignored:?} {id}");
+            assert_eq!(v1["forwarded"], *expected, "{ignored:?} {id}");
+            let module = crate::harness::test_support::module();
+            let v2 = query_wire::retrieved_v2(read().await, &module);
+            assert_eq!(v2["message"]["forwarded"], *expected, "{ignored:?} {id}");
+        }
+
+        let ctx = forward_read_ctx(http.clone(), Some("600"));
+        let page =
+            query_wire::fetched(fetch_messages(&ctx, ChannelId::new(42), None, None, 7).await);
+        assert_eq!(
+            page["messages"][0]["forwarded"]["content"],
+            shown["content"]
+        );
+        assert_eq!(page["messages"][1]["forwarded"], withheld);
+
+        let plain = get_message(&ctx, ChannelId::new(42), MessageId::new(9001)).await;
+        assert!(query_wire::retrieved(plain).get("forwarded").is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_withheld_forward_has_no_attachments_to_download() {
+        let (http, _requests, server) = fake_discord_http().await;
+        let ctx = forward_read_ctx(http, Some("210987654321098765"));
+        let error = download_attachment(&ctx, ChannelId::new(42), MessageId::new(9019))
+            .await
+            .unwrap_err();
+        assert!(matches!(error.kind, MessagingErrorKind::NoAttachments));
+        server.abort();
     }
 
     #[tokio::test]
@@ -1919,6 +2456,45 @@ mod tests {
         );
     }
 
+    /// After a restart Dione remembers no threads. A read in an old one asks
+    /// Discord for its parent once, then goes ahead.
+    #[tokio::test]
+    async fn a_read_in_an_unseen_thread_of_an_allowed_channel_looks_it_up_once() {
+        let mut message = wire_message(
+            9,
+            "from before the restart",
+            "2026-06-09T12:00:00.000000+00:00",
+            json!([]),
+        );
+        message["channel_id"] = json!("700");
+        let (discord, server) = crate::discord::introspection_wire::tests::fixture(vec![
+            ("200 OK", json!({"id":"700","guild_id":"7","name":"old","type":11,"parent_id":"42","position":0,"permission_overwrites":[]})),
+            ("200 OK", message.clone()),
+            ("200 OK", message),
+        ])
+        .await;
+        let mut raw = Config::default();
+        raw.channels.push(ChannelConfig {
+            id: "42".into(),
+            ..Default::default()
+        });
+        let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), discord.http);
+        for _ in 0..2 {
+            let read = get_message(&ctx, ChannelId::new(700), MessageId::new(9))
+                .await
+                .unwrap();
+            assert_eq!(read.into_message().content(), "from before the restart");
+        }
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "GET /api/v10/channels/700 HTTP/1.1",
+                "GET /api/v10/channels/700/messages/9 HTTP/1.1",
+                "GET /api/v10/channels/700/messages/9 HTTP/1.1",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn query_contract_fetch_authorizes_before_rejecting_conflicting_cursors() {
         let mut raw = Config::default();
@@ -1927,6 +2503,7 @@ mod tests {
             ..Default::default()
         });
         let ctx = messaging_ctx(LoadedConfig::from_raw(raw));
+        ctx.state.write().await.record_thread_parent(99, None);
         let before = Some(MessageId::new(10));
         let after = Some(MessageId::new(11));
         assert_eq!(
@@ -2237,6 +2814,27 @@ mod observation_tests {
             local.timestamp().to_rfc3339(),
             "2026-07-15T02:04:56.123456789-05:00"
         );
+    }
+
+    #[test]
+    fn v1_projection_marks_cut_embed_text_and_omits_the_key_without_embeds() {
+        let mut wire = wire_message(7, "", "2026-07-15T12:00:00Z", json!([]));
+        wire["embeds"] = json!([{"type": "rich", "title": "t".repeat(300)}]);
+        let message: Message = serde_json::from_value(wire).unwrap();
+        let view =
+            MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact).unwrap();
+        let projected = crate::discord::query_wire::message(&view);
+        assert_eq!(projected["embeds"], json!([{"title": "t".repeat(256)}]));
+        assert_eq!(projected["embeds_truncated"], json!(true));
+
+        let mut wire = wire_message(8, "plain", "2026-07-15T12:00:00Z", json!([]));
+        wire["embeds"] = json!([{"type": "link", "title": "unfurl"}]);
+        let message: Message = serde_json::from_value(wire).unwrap();
+        let view =
+            MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact).unwrap();
+        let projected = crate::discord::query_wire::message(&view);
+        assert!(projected.get("embeds").is_none());
+        assert!(projected.get("embeds_truncated").is_none());
     }
 
     #[test]

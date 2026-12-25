@@ -2,7 +2,11 @@ use crate::slack::SlackUserId;
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt, io};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{self, Write as _},
+};
 
 /// Maximum preview length, in characters, stored per access request.
 const PREVIEW_MAX: usize = 100;
@@ -214,9 +218,11 @@ impl AccessQueue {
         self.last_admin_notify = Some(Utc::now());
     }
 
-    /// Atomically writes the queue to `{state_dir}/queue.json`.
+    /// Atomically and durably writes the queue to `{state_dir}/queue.json`.
     ///
-    /// Uses write-to-tmp then rename for atomicity.
+    /// Writes and syncs a temporary file, renames it into place, then syncs
+    /// the directory. An error from that last step leaves the new file in
+    /// place but not yet known to survive a power loss.
     pub fn persist(&self) -> io::Result<()> {
         let queue_path = self.state_dir.join("queue.json");
         let tmp_path = self.state_dir.join("queue.json.tmp");
@@ -233,8 +239,12 @@ impl AccessQueue {
         let json = serde_json::to_vec_pretty(&keyed)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        std::fs::write(tmp_path.as_std_path(), &json)?;
+        let mut temporary = std::fs::File::create(tmp_path.as_std_path())?;
+        temporary.write_all(&json)?;
+        temporary.sync_all()?;
+        drop(temporary);
         std::fs::rename(tmp_path.as_std_path(), queue_path.as_std_path())?;
+        std::fs::File::open(self.state_dir.as_std_path())?.sync_all()?;
 
         Ok(())
     }
@@ -457,5 +467,31 @@ mod tests {
         let q2 = AccessQueue::load(&state_dir);
         assert_eq!(q2.list().len(), 1);
         assert_eq!(q2.list()[0].user_id, AccessRequester::Discord(99));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_reports_a_state_directory_it_cannot_sync() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+
+        let (_dir, state_dir) = temp_state();
+        let mut q = AccessQueue::load(&state_dir);
+        q.enqueue(make_request(99, "test persistence"), 50);
+
+        // Writable and searchable but not readable: the rename works and
+        // opening the directory to sync it does not.
+        std::fs::set_permissions(&state_dir, Permissions::from_mode(0o300)).unwrap();
+        // A privileged user opens it anyway, and there is nothing to observe.
+        let privileged = std::fs::File::open(&state_dir).is_ok();
+        let persisted = q.persist();
+        std::fs::set_permissions(&state_dir, Permissions::from_mode(0o700)).unwrap();
+
+        if !privileged {
+            assert_eq!(
+                persisted.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(AccessQueue::load(&state_dir).list().len(), 1);
+        }
     }
 }

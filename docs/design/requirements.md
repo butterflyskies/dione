@@ -107,7 +107,7 @@ phase: 2
 | R-27 | System shall expose `send_typing` tool for manual typing indicator | UC-23 |
 | R-28 | System shall expose `get_message` tool for single message lookup by ID | UC-24 |
 | R-29 | System shall shut down cleanly on stdin EOF, SIGTERM, or SIGINT, destroying the Discord client | All |
-| R-32 | System shall emit a channel notification when a user reacts to one of the bot's messages (emoji, user, message_id) | UC-26 |
+| R-32 | System shall emit a channel notification when a user reacts to one of the bot's messages (emoji, user, message_id) and a message from them there would pass R-03 or R-04, the reaction counting as a mention | UC-26 |
 | R-33 | System shall support sending voice messages (audio file with `IS_VOICE_MESSAGE` flag) via the reply tool | UC-27 |
 | R-34 | System shall detect inbound voice messages (attachment with voice flag) and include voice metadata in the notification | UC-28 |
 | R-35 | System shall require `GuildMessageReactions` and `GuildVoiceStates` gateway intents | UC-26, UC-29 |
@@ -116,7 +116,7 @@ phase: 2
 | R-36 | Access queue shall store at most one entry per user_id (dedup) | Threat review |
 | R-37 | Access queue message preview shall be truncated to 100 characters | Threat review |
 | R-38 | Every inbound and outbound gate shall read the current published config snapshot at the decision boundary (never retain an earlier request's snapshot across calls) | Threat review |
-| R-39 | Pending permission map shall be pruned on a 5-minute sweep | Threat review |
+| R-39 | Withdrawn in #82: a pending permission request stays until it is answered or Dione stops. It was: pending permission map shall be pruned on a 5-minute sweep | Threat review |
 | R-40 | Queue persistence shall use atomic write (tmp file + rename) | Threat review |
 | R-41 | File send guard shall canonicalize paths before state-directory check | Threat review |
 
@@ -246,7 +246,7 @@ Complete list of MCP tools Dione exposes to Claude Code:
 |------|-----------|---------|
 | `pin_message` | `chat_id`, `message_id` | Confirmation |
 | `unpin_message` | `chat_id`, `message_id` | Confirmation |
-| `create_thread` | `chat_id`, `message_id?`, `name`, `auto_archive?` | Thread channel ID |
+| `create_thread` | `channel_id`, `message_id?`, `name`, `content?`, `applied_tags?` | Thread channel ID |
 | `delete_message` | `chat_id`, `message_id` | Confirmation (bot's own only) |
 
 ### Access Management (new)
@@ -301,8 +301,8 @@ admins = ["184695080709324800"]
 id = "846209781206941736"
 require_mention = true
 allow_from = []               # empty = any member (subject to require_mention)
-allow_pk_systems = []         # PK system UUIDs (8-4-4-4-12 hex or 5-char short ID)
-allow_pk_members = []         # PK member UUIDs — OR semantics with allow_from
+allow_pk_systems = []         # full PK system UUIDs (8-4-4-4-12 hex), no short IDs
+allow_pk_members = []         # full PK member UUIDs — OR semantics with allow_from
 
 [[channels]]
 id = "912345678901234567"

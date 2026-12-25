@@ -242,6 +242,8 @@ async fn reply_log_and_celebrate_do_not_block() {
 #[tokio::test]
 async fn reply_gate_rejects_unknown_channel_without_holding() {
     let (_dir, ctx) = test_ctx(config_with_contradictionary(sample_entries()));
+    // Known not to be a thread, so its refusal needs no lookup.
+    ctx.state.write().await.record_thread_parent(999, None);
 
     let result = messaging::reply(
         &ctx,
@@ -420,6 +422,12 @@ async fn release_into_a_revoked_channel_is_refused_and_keeps_the_handle() {
         gate.clone(),
         Arc::new(dione::ingress_ledger::IngressLedger::new()),
     );
+    // Known not to be a thread, so its refusal needs no lookup.
+    ctx_revoked
+        .state
+        .write()
+        .await
+        .record_thread_parent(42, None);
     let result = messaging::release_held(&ctx_revoked, &handle).await;
     assert!(
         matches!(result, Err(RejectedHandle::SendFailed { handle: failed, error: DeliveryCause::OutboundDenied(_), progress: DeliveryProgress::None, .. }) if failed == handle)

@@ -30,9 +30,11 @@ struct Thread {
     reply_handle: Value,
     server_dir: tempfile::TempDir,
     state: tempfile::TempDir,
+    _configuration: crate::config::ConfigCacheGuard,
 }
 
 async fn thread() -> Thread {
+    let _configuration = crate::config::config_cache_guard_async().await;
     let slack = FakeSlack::start().await;
     let ws = slack.socket_listener().await;
     let state = tempfile::TempDir::new().unwrap();
@@ -96,6 +98,7 @@ async fn thread() -> Thread {
         reply_handle,
         server_dir,
         state,
+        _configuration,
     }
 }
 
@@ -157,6 +160,27 @@ async fn a_held_slack_reply_posts_nothing_until_no_rly_releases_it_once() {
     let replay = thread.call("no_rly", json!({"handle": handle})).await;
     assert!(replay["error"].is_string(), "{replay}");
     assert_eq!(thread.slack.posts().len(), 1, "a handle releases once");
+}
+
+#[tokio::test]
+async fn a_slack_reply_with_a_literal_backslash_n_is_refused_not_held() {
+    let thread = thread().await;
+    let refused = handle_request(
+        &thread.server,
+        request(
+            "slack_reply",
+            json!({"reply_handle": thread.reply_handle, "text": r"the service is degraded\nstill"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|error| error.contains("outside code, so nothing was sent")),
+        "{refused}"
+    );
+    assert!(thread.slack.posts().is_empty());
 }
 
 #[tokio::test]
