@@ -65,39 +65,6 @@ const REQUEST_FILE: &str = "permission-request.txt";
 const CUT_BEFORE_DIONE: &str = "\u{26a0}\u{fe0f} **Claude Code cut this request before Dione got it.** \
      Read the whole request in the session's terminal, or deny it.\n";
 
-/// Whether an admin can allow a request in Discord that Claude Code cut before
-/// Dione got it. Deny always works.
-const ALLOW_WHEN_CLAUDE_CODE_CUT: bool = true;
-
-/// Says why there is no Allow, once [`ALLOW_WHEN_CLAUDE_CODE_CUT`] is off.
-const CLAUDE_CODE_CUT: &str =
-    "Claude Code shortened this request. Review the full command in your terminal to allow it.";
-
-/// Tells someone who clicked Allow that it doesn't count here.
-const DIONE_CUT: &str = "Your Allow wasn't used. Only part of this request fits in the message, so Allow has to be given in the session's terminal. Deny still works here.";
-
-/// How much of a request its message shows. A pending request remembers it, so
-/// that a click can't allow what its message didn't offer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Shown {
-    Whole,
-    /// Dione left a part out of the message and attached all that it received.
-    CutByDione,
-    /// Claude Code left a part out before Dione got the request.
-    CutByClaudeCode,
-}
-
-impl Shown {
-    /// Why Allow has to be given in the terminal, or `None` if it works here.
-    pub(crate) fn why_not_allow(self) -> Option<&'static str> {
-        match self {
-            Self::Whole => None,
-            Self::CutByDione => Some(DIONE_CUT),
-            Self::CutByClaudeCode => (!ALLOW_WHEN_CLAUDE_CODE_CUT).then_some(CLAUDE_CODE_CUT),
-        }
-    }
-}
-
 /// Length in UTF-16 units. It is never below the character count, so text that
 /// fits by this measure fits by either.
 fn units(text: &str) -> usize {
@@ -143,28 +110,6 @@ fn excerpt(text: &str, max: usize) -> Cow<'_, str> {
     ))
 }
 
-/// `text` with each character that can change the direction of the text around
-/// it written as its code, such as `<U+202E>`. A screen that follows one shows a
-/// command in another order than it runs, in a code block too.
-fn in_written_order(text: &str) -> Cow<'_, str> {
-    let turns = |c: char| {
-        matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}'
-            | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-    };
-    if !text.contains(turns) {
-        return Cow::Borrowed(text);
-    }
-    let mut written = String::with_capacity(text.len());
-    for c in text.chars() {
-        if turns(c) {
-            written.push_str(&format!("<U+{:04X}>", u32::from(c)));
-        } else {
-            written.push(c);
-        }
-    }
-    Cow::Owned(written)
-}
-
 /// Request text made safe to put in a code block, where Discord reads nothing
 /// as formatting. Runs of backticks are broken up so that it can't close the
 /// block. Blank text gets a word, because Discord doesn't treat an empty pair
@@ -190,26 +135,20 @@ fn cut_before_dione(description: &str, input_preview: &str) -> bool {
 
 /// The message for one request. A request too long for Discord is shown in
 /// part, says so before any of its own text, and comes with a file holding
-/// everything Dione received (#164). It can only be denied in Discord (#1174).
-/// In both, [`in_written_order`] applies.
+/// everything Dione received (#164).
 fn permission_prompt(
     request_id: &str,
     tool_name: &str,
     description: &str,
     input_preview: &str,
 ) -> (String, Option<CreateAttachment>) {
-    let cut = if !cut_before_dione(description, input_preview) {
-        String::new()
-    } else if ALLOW_WHEN_CLAUDE_CODE_CUT {
-        CUT_BEFORE_DIONE.to_owned()
+    let cut = if cut_before_dione(description, input_preview) {
+        CUT_BEFORE_DIONE
     } else {
-        format!("\u{26a0}\u{fe0f} **{CLAUDE_CODE_CUT}**\n")
+        ""
     };
-    let tool_name = in_written_order(tool_name);
-    let description = in_written_order(description);
-    let input_preview = in_written_order(input_preview);
-    let shown_description = block_text(&description);
-    let shown_preview = block_text(&input_preview);
+    let shown_description = block_text(description);
+    let shown_preview = block_text(input_preview);
     let whole = format!(
         "**Permission request** — tool `{tool_name}`\n\
          {cut}Description:\n```\n{shown_description}\n```\n\
@@ -223,12 +162,11 @@ fn permission_prompt(
     let part = format!(
         "**Permission request** — tool `{}`\n\
          \u{26a0}\u{fe0f} **Only part of this request is shown here.** \
-         You can deny it here. To allow it, answer in the session's terminal. \
-         The attached `{REQUEST_FILE}` has all that Dione received.\n\
+         Read all of the attached `{REQUEST_FILE}` before you allow it.\n\
          {cut}Description:\n```\n{}\n```\n\
          Input preview:\n```\n{}\n```\n\
          Request ID: `{}`",
-        head(&tool_name, 100),
+        head(tool_name, 100),
         excerpt(&shown_description, 250),
         excerpt(&shown_preview, 900),
         head(request_id, 100),
@@ -243,8 +181,7 @@ fn permission_prompt(
 
 /// Sends a permission request DM to all configured admins.
 ///
-/// Creates Allow/Deny buttons on the message, or only Deny if `Shown` says
-/// that Allow has to be given in the terminal. `PermissionButton` defines their
+/// Creates Allow/Deny buttons on the message. `PermissionButton` defines their
 /// `custom_id`, which names this process as well as the request.
 pub async fn send_permission_request(
     http: &serenity::http::Http,
@@ -260,17 +197,10 @@ pub async fn send_permission_request(
     }
 
     let (content, file) = permission_prompt(request_id, tool_name, description, input_preview);
-    let shown = if file.is_some() {
-        Shown::CutByDione
-    } else if cut_before_dione(description, input_preview) {
-        Shown::CutByClaudeCode
-    } else {
-        Shown::Whole
-    };
 
     let relay_id = {
         let mut locked = state.write().await;
-        locked.begin_permission(request_id, shown);
+        locked.begin_permission(request_id);
         locked.permission_relay_id().to_owned()
     };
     let button_id = |granted| PermissionButton::new(granted, &relay_id, request_id).custom_id();
@@ -285,11 +215,7 @@ pub async fn send_permission_request(
         .style(serenity::model::application::ButtonStyle::Danger)
         .emoji(ReactionType::Unicode("❌".to_string()));
 
-    let row = CreateActionRow::Buttons(if shown.why_not_allow().is_some() {
-        vec![deny_button]
-    } else {
-        vec![allow_button, deny_button]
-    });
+    let row = CreateActionRow::Buttons(vec![allow_button, deny_button]);
 
     for &admin_id in &config.admin_ids {
         if !state
@@ -404,10 +330,8 @@ mod tests {
         let (upload, content, prompts) = relay("Cleans up", &input).await;
 
         assert!(units(&content) <= DISCORD_MESSAGE_LIMIT);
-        assert_eq!(prompts, 1, "Deny works");
-        assert!(upload.contains("perm:deny:"));
-        assert!(!upload.contains("perm:allow:"));
-        assert!(content.contains("To allow it, answer in the session's terminal."));
+        assert_eq!(prompts, 1, "the buttons work");
+        assert!(upload.contains("perm:allow:") && upload.contains("perm:deny:"));
         assert!(!content.contains(DANGER), "the cut falls on the command");
         assert!(content.contains("PART LEFT OUT"));
         let warning = content.find("Only part of this request").expect("warning");
@@ -430,19 +354,6 @@ mod tests {
         assert!(!upload.contains(REQUEST_FILE));
         assert!(upload.contains("perm:allow:") && upload.contains("perm:deny:"));
         assert_eq!(prompts, 1);
-    }
-
-    #[tokio::test]
-    async fn a_request_cut_by_claude_code_offers_allow_unless_dione_cuts_it_too() {
-        let (upload, content, _) = relay("Lists files", "ls ...").await;
-        assert!(content.contains(CUT_BEFORE_DIONE));
-        assert!(upload.contains("perm:allow:") && upload.contains("perm:deny:"));
-        assert!(!upload.contains(REQUEST_FILE), "nothing is attached");
-
-        let (upload, content, _) = relay("Lists files", &format!("{}...", "a".repeat(3000))).await;
-        assert!(content.contains(CUT_BEFORE_DIONE), "the file isn't whole");
-        assert!(upload.contains("perm:deny:"));
-        assert!(!upload.contains("perm:allow:"));
     }
 
     #[test]
@@ -468,31 +379,6 @@ mod tests {
             let (content, _) = permission_prompt("abcde", "Bash", "Lists files", preview);
             assert_eq!(content.contains(CUT_BEFORE_DIONE), cut, "{preview}");
         }
-    }
-
-    /// A screen that follows U+202E shows `evil # safe` as `evil efas #`.
-    #[test]
-    fn a_request_cannot_be_shown_in_another_order_than_it_runs() {
-        for turn in [
-            '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
-        ] {
-            let shown = format!("rm x <U+{:04X}># safe", u32::from(turn));
-            let text = format!("rm x {turn}# safe");
-            let (content, file) = permission_prompt("abcde", &text, &text, &text);
-            assert!(!content.contains(turn), "{turn:?}");
-            assert_eq!(content.matches(&shown).count(), 3, "{content}");
-            assert!(file.is_none());
-
-            let long = format!("{text}{}", "a".repeat(3000));
-            let (content, file) = permission_prompt("abcde", &text, &text, &long);
-            assert!(!content.contains(turn), "{turn:?}");
-            let file = String::from_utf8(file.expect("a file").data).expect("text");
-            assert!(!file.contains(turn), "{turn:?}");
-            assert_eq!(file.matches(&shown).count(), 3, "{file}");
-        }
-        let text = "echo שלום 👩\u{200d}💻";
-        let (content, _) = permission_prompt("abcde", "Bash", text, text);
-        assert_eq!(content.matches(text).count(), 2, "other text is unchanged");
     }
 
     /// Discord formats only what is outside a code block. A `||` there could

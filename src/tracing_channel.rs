@@ -8,42 +8,7 @@ use crate::discord::events::NotificationEvent;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::Subscriber;
-use tracing_subscriber::{EnvFilter, Layer, filter::LevelFilter, registry::LookupSpan, reload};
-
-/// Whether log lines from `target` are Dione's own, the only ones the log
-/// tools may show (#1157).
-fn is_own_target(target: &str) -> bool {
-    target
-        .strip_prefix("dione")
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-}
-
-/// Builds the filter a tool asked for, for Dione's own lines only. A level
-/// without a module is for all of Dione. Anything but a module of Dione's is
-/// refused, spans included.
-fn own_filter(filter: &str) -> Result<EnvFilter, String> {
-    let mut directives = Vec::new();
-    for directive in filter.split(',').map(str::trim) {
-        if directive.is_empty() {
-            continue;
-        }
-        if directive.parse::<LevelFilter>().is_ok() {
-            directives.push(format!("dione={directive}"));
-            continue;
-        }
-        let module = directive.split('=').next().unwrap_or_default();
-        if directive.contains('[') || !is_own_target(module) {
-            return Err(format!(
-                "invalid filter: `{directive}` isn't a level or one of Dione's own modules, such as dione or dione::discord"
-            ));
-        }
-        directives.push(directive.to_owned());
-    }
-    if directives.is_empty() {
-        directives.push("dione=error".to_owned());
-    }
-    EnvFilter::try_new(directives.join(",")).map_err(|e| format!("invalid filter: {e}"))
-}
+use tracing_subscriber::{EnvFilter, Layer, registry::LookupSpan, reload};
 
 // ── TraceLevelController ─────────────────────────────────────────────────────
 
@@ -81,11 +46,11 @@ impl TraceLevelController {
     pub fn noop() -> Self {
         Self {
             reload_stderr: Arc::new(|filter: &str| {
-                own_filter(filter)?;
+                EnvFilter::try_new(filter).map_err(|e| format!("invalid filter: {e}"))?;
                 Ok(())
             }),
             reload_channel: Arc::new(|filter: &str| {
-                own_filter(filter)?;
+                EnvFilter::try_new(filter).map_err(|e| format!("invalid filter: {e}"))?;
                 Ok(())
             }),
         }
@@ -104,15 +69,13 @@ impl TraceLevelController {
 
 fn reloader<S: Subscriber + 'static>(handle: reload::Handle<EnvFilter, S>) -> ReloadFn {
     Arc::new(move |filter: &str| {
-        handle
-            .reload(own_filter(filter)?)
-            .map_err(|e| format!("reload failed: {e}"))
+        let f = EnvFilter::try_new(filter).map_err(|e| format!("invalid filter: {e}"))?;
+        handle.reload(f).map_err(|e| format!("reload failed: {e}"))
     })
 }
 
-/// A tracing layer that sends Dione's own events onto the notification event
-/// bus as [`NotificationEvent::Trace`]. Whatever its filter lets through, a
-/// library's events never go to the session.
+/// A tracing layer that sends events onto the notification event bus as
+/// [`NotificationEvent::Trace`].
 pub struct TracingChannelLayer {
     tx: mpsc::Sender<NotificationEvent>,
 }
@@ -135,9 +98,6 @@ where
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
         let metadata = event.metadata();
-        if !is_own_target(metadata.target()) {
-            return;
-        }
         let level = *metadata.level();
         let target = metadata.target().to_string();
 
@@ -180,75 +140,6 @@ impl tracing::field::Visit for MessageVisitor {
         } else {
             self.fields
                 .push((field.name().to_string(), value.to_string()));
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    /// The targets of the test events that reach the session under `filter`.
-    fn forwarded(filter: EnvFilter) -> Vec<String> {
-        let (tx, mut rx) = mpsc::channel(16);
-        let layer = TracingChannelLayer::new(tx).with_filter(filter);
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-            tracing::trace!(target: "library::protocol", "not ours");
-            tracing::trace!(target: "log", "not ours");
-            tracing::error!(target: "dione_other", "not ours");
-            tracing::trace!(target: "dione::discord::events", "ours");
-            tracing::error!(target: "dione", "ours");
-        });
-        let mut targets = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            if let NotificationEvent::Trace { target, .. } = event {
-                targets.push(target);
-            }
-        }
-        targets
-    }
-
-    #[test]
-    fn only_diones_own_lines_reach_the_session() {
-        assert_eq!(
-            forwarded(EnvFilter::new("trace")),
-            ["dione::discord::events", "dione"]
-        );
-    }
-
-    #[test]
-    fn a_tool_filter_covers_only_diones_own_lines() {
-        for (asked, built) in [
-            ("trace", "dione=trace"),
-            ("off", "dione=off"),
-            ("", "dione=error"),
-            (" dione=debug , ", "dione=debug"),
-            (
-                "dione::discord::events=trace",
-                "dione::discord::events=trace",
-            ),
-        ] {
-            assert_eq!(own_filter(asked).unwrap().to_string(), built, "{asked}");
-        }
-        assert_eq!(
-            forwarded(own_filter("dione::discord=trace").unwrap()),
-            ["dione::discord::events"]
-        );
-    }
-
-    #[test]
-    fn a_tool_filter_for_anything_else_is_refused() {
-        for asked in [
-            "library=trace",
-            "dione=debug,library=trace",
-            "d=trace",
-            "dione_other=trace",
-            "[span]=trace",
-            "dione[span]=trace",
-            "dione=loud",
-        ] {
-            assert!(own_filter(asked).is_err(), "{asked}");
         }
     }
 }

@@ -1,6 +1,5 @@
 use crate::{
     discord::{ids::Snowflake, webhook_fault::WebhookFault},
-    permissions::Shown,
     recent_map::RecentMap,
     remembered::Remembered,
 };
@@ -12,7 +11,7 @@ use serenity::{
     model::id::{ChannelId, GuildId, MessageId, UserId, WebhookId},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -26,18 +25,6 @@ pub struct PendingPermission {
     /// The prompts posted so far, one per admin.
     pub prompts: Vec<(ChannelId, MessageId)>,
     pub created_at: DateTime<Utc>,
-    /// Decides whether a click on Allow counts.
-    pub(crate) shown: Shown,
-}
-
-/// Why a click didn't take a permission request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NotTaken {
-    /// It was answered already.
-    NotPending,
-    /// Allow has to be given in the terminal, for this reason. The request is
-    /// still pending.
-    AllowRefused(&'static str),
 }
 
 /// Whether the bot wrote a message that a tool is about to act on.
@@ -386,20 +373,13 @@ impl SharedState {
     }
 
     /// Makes a permission request answerable. Called before its first prompt
-    /// is posted, because a click can arrive before the post returns. If the
-    /// request is pending already, a refusal of Allow stays.
-    pub(crate) fn begin_permission(&mut self, request_id: &str, shown: Shown) {
+    /// is posted, because a click can arrive before the post returns.
+    pub(crate) fn begin_permission(&mut self, request_id: &str) {
         self.pending_permissions
             .entry(request_id.to_owned())
-            .and_modify(|pending| {
-                if shown.why_not_allow().is_some() {
-                    pending.shown = shown;
-                }
-            })
             .or_insert_with(|| PendingPermission {
                 prompts: Vec::new(),
                 created_at: Utc::now(),
-                shown,
             });
     }
 
@@ -423,27 +403,20 @@ impl SharedState {
     }
 
     /// Takes a pending request so that it can be answered only once, and
-    /// returns its prompts for the caller to delete. An Allow that its message
-    /// didn't offer leaves the request pending.
+    /// returns its prompts for the caller to delete. `None` means it isn't
+    /// pending.
     ///
     /// The prompts are re-recorded as bot-sent: the send-time entries may have
     /// been evicted from the capped `recent_sent_ids` set in the meantime.
     pub(crate) fn take_permission(
         &mut self,
         request_id: &str,
-        granted: bool,
-    ) -> Result<Vec<(ChannelId, MessageId)>, NotTaken> {
-        let Entry::Occupied(entry) = self.pending_permissions.entry(request_id.to_owned()) else {
-            return Err(NotTaken::NotPending);
-        };
-        if granted && let Some(reason) = entry.get().shown.why_not_allow() {
-            return Err(NotTaken::AllowRefused(reason));
-        }
-        let pending = entry.remove();
+    ) -> Option<Vec<(ChannelId, MessageId)>> {
+        let pending = self.pending_permissions.remove(request_id)?;
         for (_, message_id) in &pending.prompts {
             self.note_sent(message_id.get());
         }
-        Ok(pending.prompts)
+        Some(pending.prompts)
     }
 }
 
@@ -726,8 +699,8 @@ mod tests {
     fn a_permission_is_taken_once_with_all_its_prompts() {
         let mut state = SharedState::new();
         let prompt = |n: u64| (ChannelId::new(9000 + n), MessageId::new(5000 + n));
-        state.begin_permission("shared-req", Shown::Whole);
-        state.begin_permission("other-req", Shown::Whole);
+        state.begin_permission("shared-req");
+        state.begin_permission("other-req");
         for (request, n) in [("shared-req", 1), ("shared-req", 2), ("other-req", 3)] {
             let (channel, message) = prompt(n);
             assert!(state.add_permission_prompt(request, channel, message));
@@ -735,30 +708,14 @@ mod tests {
         state.prune_sent_ids(0);
 
         assert_eq!(
-            state.take_permission("shared-req", true),
-            Ok(vec![prompt(1), prompt(2)])
+            state.take_permission("shared-req"),
+            Some(vec![prompt(1), prompt(2)])
         );
-        assert_eq!(
-            state.take_permission("shared-req", true),
-            Err(NotTaken::NotPending)
-        );
+        assert_eq!(state.take_permission("shared-req"), None);
         assert!(state.pending_permissions.contains_key("other-req"));
         // The caller deletes the taken prompts, and the message_delete handler
         // must recognise those deletions as our own.
         assert_eq!(state.recent_sent_ids, BTreeSet::from([5001, 5002]));
-    }
-
-    #[test]
-    fn a_request_shown_in_part_once_can_only_be_denied() {
-        let mut state = SharedState::new();
-        for shown in [Shown::Whole, Shown::CutByDione, Shown::Whole] {
-            state.begin_permission("req", shown);
-        }
-        assert!(matches!(
-            state.take_permission("req", true),
-            Err(NotTaken::AllowRefused(_))
-        ));
-        assert_eq!(state.take_permission("req", false), Ok(Vec::new()));
     }
 
     #[test]

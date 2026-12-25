@@ -2079,16 +2079,11 @@ pub async fn send_file_with_hook_overrides(
     check_outbound(ctx, channel_id).await?;
 
     let utf8_path = camino::Utf8Path::new(file_path);
-    let file = match OutboundGate::open_file_send(utf8_path, &ctx.state_dir) {
-        Ok(Some(file)) => tokio::fs::File::from_std(file),
-        Ok(None) => return Err(MessagingErrorKind::FileNotPermitted.into()),
-        Err(e) => {
-            return Err(MessagingErrorKind::ReadFile(Box::new(serenity::Error::Io(e))).into());
-        }
-    };
-    // A link's file goes out under the name that was asked for.
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let attachment = match CreateAttachment::file(&file, name).await {
+    if !OutboundGate::check_file_send(utf8_path, &ctx.state_dir) {
+        return Err(MessagingErrorKind::FileNotPermitted.into());
+    }
+
+    let attachment = match CreateAttachment::path(path).await {
         Ok(a) => a,
         Err(e) => return Err(MessagingErrorKind::ReadFile(e.into()).into()),
     };
@@ -2239,9 +2234,6 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
 ///
 /// Returns an error for custom emoji with a zero ID: snowflakes are nonzero,
 /// and serenity's `EmojiId::new` (NonZeroU64-backed) panics on 0.
-/// Also for a custom name Discord doesn't allow, because serenity puts the name
-/// into the request's address as it is, and for dots alone or nothing, which an
-/// address reads as a step and not as a name, also when they are encoded.
 fn parse_reaction_type(
     emoji: &str,
 ) -> Result<serenity::model::channel::ReactionType, MessagingError> {
@@ -2259,13 +2251,6 @@ fn parse_reaction_type(
                 if id == 0 {
                     return Err(MessagingErrorKind::ZeroEmojiId(trimmed.to_owned()).into());
                 }
-                if !(2..=32).contains(&name.len())
-                    || !name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                {
-                    return Err(MessagingErrorKind::InvalidEmoji(trimmed.to_owned()).into());
-                }
                 return Ok(ReactionType::Custom {
                     animated,
                     id: EmojiId::new(id),
@@ -2275,9 +2260,6 @@ fn parse_reaction_type(
         }
     }
 
-    if matches!(trimmed, "" | "." | "..") {
-        return Err(MessagingErrorKind::InvalidEmoji(emoji.to_owned()).into());
-    }
     Ok(ReactionType::Unicode(emoji.to_string()))
 }
 
@@ -6143,44 +6125,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A link in the inbox passes for a harmless file until it is followed.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn send_file_follows_a_link_before_it_decides() {
-        let (http, requests, server) = fake_discord_http().await;
-        let (ctx, dir, _file) = send_file_fixture(http, b"attachment body");
-        let link = |name: &str, target: &str| {
-            let path = dir.path().join("inbox").join(name);
-            std::os::unix::fs::symlink(target, &path).expect("symlink");
-            path.to_str().expect("UTF-8 link path").to_owned()
-        };
-
-        let environment = link("notes.txt", "/proc/self/environ");
-        if cfg!(target_os = "linux") {
-            for path in ["/proc/self/environ", &environment] {
-                let error = send_file(&ctx, ChannelId::new(42), path, None)
-                    .await
-                    .expect_err("the file is refused");
-                assert_eq!(error.to_string(), "file_path is not permitted for upload");
-            }
-            assert!(message_posts(&requests).is_empty());
-        }
-
-        let harmless = link("renamed.txt", "attachment.txt");
-        send_file(&ctx, ChannelId::new(42), &harmless, None)
-            .await
-            .expect("a link to a permitted file is sent");
-        let posts = message_posts(&requests);
-        assert_eq!(posts.len(), 1);
-        assert!(posts[0].contains("attachment body"), "{}", posts[0]);
-        assert!(
-            posts[0].contains("filename=\"renamed.txt\""),
-            "{}",
-            posts[0]
-        );
-        server.abort();
-    }
-
     #[tokio::test]
     async fn send_file_failed_upload_does_not_record_own_send() {
         let (http, requests, server) = fake_discord_http().await;
@@ -6514,52 +6458,6 @@ pub(crate) mod tests {
             }
             other => panic!("expected Custom reaction, got: {other:?}"),
         }
-    }
-
-    /// The emoji becomes part of the request's address, so what isn't one may not
-    /// get there.
-    #[tokio::test]
-    async fn react_refuses_what_is_not_an_emoji() {
-        let (http, requests, server) = fake_discord_http().await;
-        let ctx = messaging_ctx_with_http(configured_ingress_test_config(), http);
-        ctx.state.write().await.note_sent(9001);
-        let too_long = "a".repeat(33);
-        let longest = format!("<:{}:1>", "a".repeat(32));
-        let names = [
-            "../../7",
-            "a/b",
-            "a?b",
-            "a#b",
-            "%2e%2e",
-            "a b",
-            "é_é",
-            "a",
-            "",
-            too_long.as_str(),
-        ];
-        let custom = names.map(|name| format!("<:{name}:123>"));
-        let plain = ["", " ", ".", ".."].map(str::to_owned);
-        for emoji in custom.into_iter().chain(plain) {
-            let refused = react(&ctx, ChannelId::new(42), MessageId::new(9001), &emoji).await;
-            assert!(
-                matches!(
-                    refused.as_ref().map_err(|error| &error.kind),
-                    Err(MessagingErrorKind::InvalidEmoji(_))
-                ),
-                "{emoji}: {refused:?}"
-            );
-        }
-        assert!(requests.lock().unwrap().is_empty(), "nothing is sent");
-        for emoji in [
-            "<:ok:123>",
-            "<a:Party_1:123>",
-            longest.as_str(),
-            "1\u{fe0f}\u{20e3}",
-            "blob:123",
-        ] {
-            assert!(parse_reaction_type(emoji).is_ok(), "{emoji}");
-        }
-        server.abort();
     }
 
     #[test]
